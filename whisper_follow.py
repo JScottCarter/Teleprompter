@@ -6,7 +6,7 @@ The teleprompter streams raw microphone audio (16 kHz, mono, 16-bit) to stdin. O
   level <0..1>          mic meter
   hyp <text>            transcription of the last few seconds, at most every ~0.15 s while speaking
 
-Run with the tts venv: HF_HOME=<Blender>\tts\hf-cache  HF_HUB_OFFLINE=1  python whisper_follow.py
+Run with the tts venv: HF_HOME=<tts>\hf-cache  HF_HUB_OFFLINE=1  python whisper_follow.py
 Test with a file:      python whisper_follow.py --wav take.wav   (real-time; lines get an @audio-seconds stamp)
 """
 import argparse

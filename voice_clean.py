@@ -1,6 +1,6 @@
 """Clean up a band-limited voice track (webcam or Bluetooth headset mic) without any downloads.
 
-    tts/.venv/Scripts/python.exe tools/teleprompter/voice_clean.py in.wav out.wav [--lufs -14] [--air 1.0] [--tone -62]
+    <tts>/.venv/Scripts/python.exe voice_clean.py in.wav out.wav [--lufs -14] [--air 1.0] [--tone -62]
 
 What it does (all plain DSP with numpy/scipy):
   high-pass 80 Hz          rumble and desk thumps

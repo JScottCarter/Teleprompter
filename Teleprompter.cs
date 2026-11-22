@@ -49,6 +49,7 @@ namespace Prompter
         public string LastScript = "";
         public double LastPos = 0;
         public bool FirstRunDone = false;
+        public string TtsDir = "";            // Whisper environment folder; empty = search (see FindTts)
         public bool Blackout = false;         // keep the strip's screen black all the time (L)
         public bool BlackoutTakes = true;     // black it out during takes and light checks: a bright monitor lights you from below and reflects in glass behind you
         public bool BlackoutAll = false;      // ...and every other screen too
@@ -1003,7 +1004,8 @@ namespace Prompter
             AllowDrop = true; Focusable = true;
             MinWidth = 300; MinHeight = 140;
 
-            string fontDir = System.IO.Path.GetFullPath(System.IO.Path.Combine(appDir, "..", "fonts"));
+            string fontDir = System.IO.Path.Combine(appDir, "fonts");
+            if (!File.Exists(System.IO.Path.Combine(fontDir, "Geist-Bold.ttf"))) fontDir = System.IO.Path.GetFullPath(System.IO.Path.Combine(appDir, "..", "fonts"));
             font = File.Exists(System.IO.Path.Combine(fontDir, "Geist-Bold.ttf"))
                 ? new FontFamily(new Uri(fontDir.Replace('\\', '/') + "/"), "./#Geist, Segoe UI")
                 : new FontFamily("Segoe UI");
@@ -2122,20 +2124,41 @@ namespace Prompter
         }
 
         WhisperFollower wf;
+
+        // The Whisper environment (a Python venv with torch + transformers, and the model in hf-cache).
+        // Looked for in: settings TtsDir, TELEPROMPTER_TTS, then a "tts" folder here, next to this folder,
+        // or in the Blender project beside it.
+        string FindTts()
+        {
+            var cands = new List<string>();
+            if (!string.IsNullOrEmpty(cfg.TtsDir)) cands.Add(cfg.TtsDir);
+            string env = Environment.GetEnvironmentVariable("TELEPROMPTER_TTS");
+            if (!string.IsNullOrEmpty(env)) cands.Add(env);
+            cands.Add(System.IO.Path.Combine(appDir, "tts"));
+            cands.Add(System.IO.Path.Combine(appDir, "..", "tts"));
+            cands.Add(System.IO.Path.Combine(appDir, "..", "Blender", "tts"));
+            cands.Add(System.IO.Path.Combine(appDir, "..", "..", "tts"));
+            foreach (var c in cands)
+            {
+                try { string full = System.IO.Path.GetFullPath(c); if (File.Exists(System.IO.Path.Combine(full, ".venv", "Scripts", "python.exe"))) return full; } catch { }
+            }
+            return null;
+        }
         bool VoiceOn() { return sr != null || wf != null; }
 
         void StartVoice()
         {
             if (sr != null || wf != null) return;
             // Preferred: Whisper on the GPU (much better on a far, hot camera mic). Falls back to Windows speech.
-            string py = System.IO.Path.GetFullPath(System.IO.Path.Combine(appDir, "..", "..", "tts", ".venv", "Scripts", "python.exe"));
+            string tts = FindTts();
+            string py = tts == null ? "" : System.IO.Path.Combine(tts, ".venv", "Scripts", "python.exe");
             string helper = System.IO.Path.Combine(appDir, "whisper_follow.py");
             if (File.Exists(py) && File.Exists(helper))
             {
                 try
                 {
                     Toast("Loading the voice model (about 10 s)...", 15);
-                    wf = new WhisperFollower(py, helper, System.IO.Path.GetFullPath(System.IO.Path.Combine(appDir, "..", "..", "tts", "hf-cache")));
+                    wf = new WhisperFollower(py, helper, System.IO.Path.Combine(tts, "hf-cache"));
                     wf.Device = MicCapture.Find(FollowMicName());
                     wf.Line += line => Dispatcher.BeginInvoke(new Action(() =>
                     {

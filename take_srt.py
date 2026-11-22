@@ -1,6 +1,6 @@
 """Subtitles for a teleprompter take: the script's words, timed to when they were actually spoken.
 
-    tts/.venv/Scripts/python.exe tools/teleprompter/take_srt.py --wav take.wav --script script.txt --out take.srt
+    <tts>/.venv/Scripts/python.exe take_srt.py --wav take.wav --script script.txt --out take.srt
         [--start 3.5] [--end 80.4] [--fix "allowed only two=only allowed two" ...]
 
 --wav    16 kHz mono wav of the take (see READ ME: Blender's aud module writes one)

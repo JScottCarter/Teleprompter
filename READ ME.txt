@@ -2,10 +2,12 @@ TELEPROMPTER
 ============
 
 A strip that sits right under the webcam, follows your voice, and records every take.
-Nothing to install: it runs on Windows' own speech recognition and camera engine.
+The app itself needs only Windows (PowerShell 5.1 and .NET, built in). Voice follow is best with the Whisper
+environment (see WHISPER ENVIRONMENT); without it, it falls back to Windows' own speech recognition.
 
 START
-  Double-click "Teleprompter.bat" (in the Blender folder), or drag a script .txt onto it.
+  Double-click "Teleprompter.bat" here (or the Teleprompter shortcut on the desktop / taskbar), or drag a script
+  .txt onto it.
   First run: the strip opens at the top of the big monitor with an orange arrow. Drag the strip until the arrow
   points straight at the lens, drag an edge to resize (keep it narrow: 5 to 7 words a line), press Enter.
 
@@ -81,7 +83,26 @@ OTHER PROGRAMS
   Anything that can send a window message can drive it: PostMessage(window, 0x8001, virtual-key, 0).
 
 FILES
+  Teleprompter.bat  start it (double-click, or drop a script on it)
   Teleprompter.ps1  launcher (compiles Teleprompter.cs at start, about 2 seconds)
-  Teleprompter.cs   the app          recorder.ps1  camera recording helper
-  settings.json     your position, size, font and choices (delete it to start fresh)
+  Teleprompter.cs   the app          recorder.ps1  camera recording, face detection, camera controls
+  whisper_follow.py voice follow (Whisper on the GPU)
+  take_srt.py       subtitles for a take, worded like the script, timed to what was said
+  edit_take.py      Blender edit of a take: automatic cut with 1 s lead-in and hold, -14 LUFS, crop,
+                    optional burned-in captions (--burn) and voice cleanup (--clean)
+  voice_clean.py    EQ, "air" and room tone for band-limited mics
+  fonts\            Geist Bold (SIL Open Font License)
+  settings.json     your position, size, font and choices (local, not in git; delete it to start fresh)
   error.log         only appears if something goes wrong
+
+WHISPER ENVIRONMENT (voice follow, subtitles, voice cleanup)
+  A folder <tts> holding a Python venv with torch, transformers and scipy (<tts>\.venv\Scripts\python.exe) and
+  the Whisper small.en model in <tts>\hf-cache. Found automatically in: settings.json "TtsDir", the
+  TELEPROMPTER_TTS environment variable, or a "tts" folder here, beside this folder, or in the Blender project
+  beside it (on this machine: C:\Users\jscot\AI Projects\Blender\tts).
+
+EDITING A TAKE (run from this folder)
+  blender.exe -b --factory-startup -P edit_take.py -- --take take.mp4 --crop 318,180,1320 --srt take.srt [--burn]
+     prints the cut it chose, e.g. "cut 4.54 to 82.22 s"
+  <tts>\.venv\Scripts\python.exe take_srt.py --wav take.wav --script script.txt --out take.srt --start 4.54 --end 82.22
+     (give take_srt the same start and end as the edit; set HF_HOME=<tts>\hf-cache)

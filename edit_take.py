@@ -1,12 +1,12 @@
 """Cut a teleprompter take into a finished talking-head video in Blender's video editor.
 
-blender.exe -b --factory-startup -P tools/teleprompter/edit_take.py -- --take <take.mp4> --start 3.5 --end 80.4
+blender.exe -b --factory-startup -P edit_take.py -- --take <take.mp4> --start 3.5 --end 80.4
     [--out <folder>] [--name <base>] [--lufs -14] [--gamma 1.15] [--crop x,y,w] [--srt <file.srt>] [--still 40] [--no-render]
 --crop keeps a 16:9 window of the take (x, y, width in take pixels) and enlarges it to full frame. Talking head:
   find the face box (recorder.ps1 "face <jpg>"), top a little above the hair, bottom just below the shoulders.
 
 - Trims the take to [start, end] (seconds in the take).
-- Audio: decoded, short fades at the cuts, loudness to --lufs (BS.1770, same code as make_video.py) and a -1.5 dB
+- Audio: decoded, short fades at the cuts, loudness to --lufs (BS.1770) and a -1.5 dB
   peak limiter, so it matches the series' videos.
 - Picture: --gamma brightens the mid-tones (the face) without blowing out the lamp; 1.0 = untouched.
 - Writes <name>.mp4 (1080p H.264 + AAC), <name>.blend (editable), and copies --srt next to it as <name>.srt
@@ -14,12 +14,101 @@ blender.exe -b --factory-startup -P tools/teleprompter/edit_take.py -- --take <t
 """
 import bpy, os, sys, shutil, wave, argparse
 
-TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# borrow make_video's audio functions (mixdown, loudness, limit) without running its main()
-_src = open(os.path.join(TOOLS, "make_video.py"), encoding="utf-8").read()
-_g = {"__file__": os.path.join(TOOLS, "make_video.py"), "__name__": "make_video_lib"}
-exec(compile(_src.rsplit("\nmain()", 1)[0], "make_video.py", "exec"), _g)
-mixdown, loudness, limit, np = _g["mixdown"], _g["loudness"], _g["limit"], _g["np"]
+import math
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def find_tts():
+    """The Whisper/scipy Python environment: TELEPROMPTER_TTS, or a "tts" folder here, beside this folder,
+    or in the Blender project beside it."""
+    for c in (os.environ.get("TELEPROMPTER_TTS", ""), os.path.join(HERE, "tts"), os.path.join(HERE, "..", "tts"),
+              os.path.join(HERE, "..", "Blender", "tts")):
+        if c and os.path.exists(os.path.join(c, ".venv", "Scripts", "python.exe")):
+            return os.path.abspath(c)
+    return None
+
+
+# ---- audio helpers (BS.1770 loudness and a look-ahead limiter, numpy only; Blender ships no scipy)
+def mixdown(path, out_wav, rate, mono):
+    """Decode any audio Blender can read into a PCM WAV."""
+    sc = bpy.data.scenes.new("_mixdown")
+    sc.render.fps, sc.render.fps_base = 100, 1
+    st = sc.sequence_editor_create().strips.new_sound("a", path, channel=1, frame_start=1)
+    sc.frame_start, sc.frame_end = 1, st.frame_final_end
+    with bpy.context.temp_override(scene=sc):
+        bpy.ops.sound.mixdown(filepath=out_wav, container="WAV", codec="PCM", format="S16",
+                              mixrate=rate, channels="MONO" if mono else "STEREO")
+    bpy.data.scenes.remove(sc)
+    w = wave.open(out_wav)
+    x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float64) / 32768.0
+    ch = w.getnchannels()
+    w.close()
+    return x.reshape(-1, ch) if ch > 1 else x
+
+
+def lfilter(b, a, x):
+    b0, b1, b2 = b; a1, a2 = a[1], a[2]
+    x1 = x2 = y1 = y2 = 0.0
+    out = [0.0] * len(x)
+    for n, xn in enumerate(x.tolist()):
+        yn = b0 * xn + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2 = x1; x1 = xn; y2 = y1; y1 = yn
+        out[n] = yn
+    return np.asarray(out)
+
+
+def k_weight(x, fs):
+    f0, G, Q = 1681.974450955533, 3.999843853973347, 0.7071752369554196
+    K = math.tan(math.pi * f0 / fs); Vh = 10 ** (G / 20); Vb = Vh ** 0.4996667741545416
+    a0 = 1 + K / Q + K * K
+    b = [(Vh + Vb * K / Q + K * K) / a0, 2 * (K * K - Vh) / a0, (Vh - Vb * K / Q + K * K) / a0]
+    a = [1, 2 * (K * K - 1) / a0, (1 - K / Q + K * K) / a0]
+    y = lfilter(b, a, x)
+    f0, Q = 38.13547087602444, 0.5003270373238773
+    K = math.tan(math.pi * f0 / fs)
+    a = [1, 2 * (K * K - 1) / (1 + K / Q + K * K), (1 - K / Q + K * K) / (1 + K / Q + K * K)]
+    return lfilter([1, -2, 1], a, y)
+
+
+def loudness(x, fs):
+    """Integrated loudness (BS.1770 gating), measured at 16 kHz for speed."""
+    if fs == 48000:
+        n = len(x) // 3 * 3
+        x, fs = x[:n].reshape(-1, 3).mean(axis=1), 16000
+    y = k_weight(x, fs)
+    blk, hop = int(0.4 * fs), int(0.1 * fs)
+    if len(y) < blk:
+        return -70.0
+    p2 = np.concatenate([[0.0], np.cumsum(y * y)])
+    starts = np.arange(0, len(y) - blk + 1, hop)
+    z = (p2[starts + blk] - p2[starts]) / blk
+    l = -0.691 + 10 * np.log10(z + 1e-12)
+    z = z[l > -70]
+    if not len(z):
+        return -70.0
+    rel = -0.691 + 10 * np.log10(z.mean()) - 10
+    l = -0.691 + 10 * np.log10(z + 1e-12)
+    return float(-0.691 + 10 * np.log10(z[l > rel].mean()))
+
+
+def limit(x, fs, ceiling_db=-1.5, attack_ms=5, release_ms=120):
+    """Look-ahead peak limiter on a 1 ms grid: no sample ends up above the ceiling."""
+    from numpy.lib.stride_tricks import sliding_window_view
+    c = 10 ** (ceiling_db / 20)
+    hop = max(1, fs // 1000)
+    nb = -(-len(x) // hop)
+    need = np.ones(nb * hop)
+    need[: len(x)] = np.minimum(1.0, c / np.maximum(np.abs(x), 1e-9))
+    gb = need.reshape(nb, hop).min(axis=1)
+    g = sliding_window_view(np.concatenate([gb, np.ones(attack_ms)]), attack_ms + 1).min(axis=1)[:nb]
+    r = 1 - math.exp(-1.0 / release_ms)
+    env = [0.0] * nb; cur = 1.0
+    for i, v in enumerate(g.tolist()):
+        cur = v if v < cur else min(v, cur + (1 - cur) * r)
+        env[i] = cur
+    return x * np.repeat(np.asarray(env), hop)[: len(x)]
 
 argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 ap = argparse.ArgumentParser()
@@ -90,9 +179,10 @@ os.remove(os.path.join(build, "_take_audio.wav"))
 if a.clean:
     # voice_clean.py needs scipy, which lives in the tts venv, not in Blender's Python
     import subprocess
-    py = os.path.join(os.path.dirname(TOOLS), "tts", ".venv", "Scripts", "python.exe")
+    tts = find_tts()
+    py = os.path.join(tts, ".venv", "Scripts", "python.exe") if tts else "python"
     cleaned = os.path.join(build, name + "_voice_clean.wav")
-    r = subprocess.run([py, os.path.join(TOOLS, "teleprompter", "voice_clean.py"), voice, cleaned, "--lufs", str(a.lufs)],
+    r = subprocess.run([py, os.path.join(HERE, "voice_clean.py"), voice, cleaned, "--lufs", str(a.lufs)],
                        capture_output=True, text=True)
     print("EDIT " + (r.stdout.strip() or r.stderr.strip()[-300:]))
     if r.returncode == 0:
@@ -130,7 +220,7 @@ if a.crop:
 if a.burn and a.srt:
     # captions drawn into the picture: white text on a soft dark box, bottom centre, one SRT cue at a time
     import re
-    fpath = os.path.join(TOOLS, "fonts", "Geist-Bold.ttf")
+    fpath = os.path.join(HERE, "fonts", "Geist-Bold.ttf")
     capfont = bpy.data.fonts.load(fpath, check_existing=True) if os.path.exists(fpath) else None
     if capfont: capfont.pack()
     def secs(t):
