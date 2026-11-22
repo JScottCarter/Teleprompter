@@ -1,0 +1,166 @@
+"""Subtitles for a teleprompter take: the script's words, timed to when they were actually spoken.
+
+    tts/.venv/Scripts/python.exe tools/teleprompter/take_srt.py --wav take.wav --script script.txt --out take.srt
+        [--start 3.5] [--end 80.4] [--fix "allowed only two=only allowed two" ...]
+
+--wav    16 kHz mono wav of the take (see READ ME: Blender's aud module writes one)
+--start  seconds trimmed off the front in the edit; all times shift by this
+--fix    "script words=spoken words" when the reading differed from the script on purpose or by habit
+Uses Whisper small.en word timestamps (offline, tts\hf-cache). Delivery notes {..} and // are ignored.
+"""
+import argparse, difflib, re, wave
+import numpy as np
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--wav", required=True)
+ap.add_argument("--script", required=True)
+ap.add_argument("--out", required=True)
+ap.add_argument("--start", type=float, default=0.0)
+ap.add_argument("--end", type=float, default=0.0)
+ap.add_argument("--fix", action="append", default=[])
+ap.add_argument("--max-chars", type=int, default=42)
+a = ap.parse_args()
+
+text = open(a.script, encoding="utf-8").read()
+text = re.sub(r"\{[^}]*\}|//|\[[^\]]*\]", " ", text)
+text = re.sub(r"\s+", " ", text).strip()
+for f in a.fix:
+    src, dst = f.split("=", 1)
+    if src not in text:
+        raise SystemExit("--fix: '%s' not found in the script" % src)
+    text = text.replace(src, dst, 1)
+words = text.split(" ")
+norm = lambda w: re.sub(r"[^a-z0-9]", "", w.lower().replace("’", "'"))
+
+# word timestamps
+import torch
+from transformers import pipeline
+w = wave.open(a.wav)
+x = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768
+sr = w.getframerate()
+asr = pipeline("automatic-speech-recognition", model="openai/whisper-small.en",
+               device=0 if torch.cuda.is_available() else -1, chunk_length_s=25)
+chunks = asr({"raw": x, "sampling_rate": sr}, return_timestamps="word")["chunks"]
+heard = [(c["text"].strip(), c["timestamp"][0], c["timestamp"][1]) for c in chunks]
+
+# speech onset: Whisper stretches the first word back to 0, so clamp it to where the voice really starts
+win = sr // 50
+rms = np.sqrt(np.array([np.mean(x[i:i + win] ** 2) for i in range(0, len(x) - win, win)]))
+loud = rms > max(0.02, np.percentile(rms, 20) * 4)
+onset_after = lambda t: next((i * 0.02 for i in range(int(t / 0.02), len(loud)) if loud[i]), t)
+
+# map script words to heard words
+times = [None] * len(words)
+sm = difflib.SequenceMatcher(None, [norm(w) for w in words], [norm(h[0]) for h in heard], autojunk=False)
+for op, i1, i2, j1, j2 in sm.get_opcodes():
+    if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
+        for k in range(i2 - i1):
+            times[i1 + k] = [heard[j1 + k][1], heard[j1 + k][2]]
+    elif op == "replace" and j2 > j1:          # different counts: spread the span evenly
+        s0, s1 = heard[j1][1], heard[j2 - 1][2]
+        for k in range(i2 - i1):
+            times[i1 + k] = [s0 + (s1 - s0) * k / (i2 - i1), s0 + (s1 - s0) * (k + 1) / (i2 - i1)]
+# Whisper's long-form pass sometimes skips a whole stretch. Re-listen to each gap of 3+ unheard script words on a
+# short clip covering just that gap, and time those words from it.
+k = 0
+while k < len(words):
+    if times[k] is not None:
+        k += 1; continue
+    e = k
+    while e < len(words) and times[e] is None:
+        e += 1
+    if e - k >= 3:
+        t0 = (times[k - 1][1] if k > 0 else 0.0) - 0.3
+        t1 = (times[e][0] if e < len(words) else len(x) / sr) + 0.3
+        t0 = max(0.0, t0)
+        seg = x[int(t0 * sr):int(t1 * sr)]
+        sub = asr({"raw": seg, "sampling_rate": sr}, return_timestamps="word")["chunks"]
+        sh = [(c["text"].strip(), c["timestamp"][0] + t0, (c["timestamp"][1] or c["timestamp"][0]) + t0) for c in sub if c["timestamp"][0] is not None]
+        sm2 = difflib.SequenceMatcher(None, [norm(w) for w in words[k:e]], [norm(h[0]) for h in sh], autojunk=False)
+        got = 0
+        for op, i1, i2, j1, j2 in sm2.get_opcodes():
+            if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
+                for q in range(i2 - i1):
+                    times[k + i1 + q] = [sh[j1 + q][1], sh[j1 + q][2]]; got += 1
+        print("re-listened %.1f-%.1f s: timed %d of %d skipped words" % (t0, t1, got, e - k))
+    k = e
+# fill words Whisper missed by interpolation
+for k in range(len(words)):
+    if times[k] is None:
+        prev = next((times[j][1] for j in range(k - 1, -1, -1) if times[j]), 0.0)
+        nxt = next((times[j][0] for j in range(k + 1, len(words)) if times[j]), prev + 0.3)
+        times[k] = [prev, max(prev + 0.05, nxt)]
+if a.start or times[0][0] < 0.5:
+    times[0][0] = max(times[0][0], onset_after(max(a.start, 0.0)))
+    times[0][1] = max(times[0][1], times[0][0] + 0.1)
+for k in range(1, len(times)):                 # keep monotonic
+    times[k][0] = max(times[k][0], times[k - 1][0])
+    times[k][1] = max(times[k][1], times[k][0] + 0.05)
+
+# cues: break at sentence ends, then commas, keeping each cue to 2 lines of max-chars and <= 6 s
+WEAK = {"a", "an", "the", "our", "my", "his", "her", "their", "to", "of", "in", "on", "with", "and", "or", "but",
+        "that", "he", "she", "we", "i", "was", "is", "for", "at", "by", "from", "if", "when", "so"}
+cues, cur = [], []
+def flush(n=None):
+    """Close the cue; with n, close only its first n words and carry the rest into the next cue."""
+    global cur
+    if not cur:
+        return
+    n = len(cur) if n is None else n
+    cues.append(cur[:n]); cur = cur[n:]
+for k, wd in enumerate(words):
+    cur.append(k)
+    txt = " ".join(words[i] for i in cur)
+    nxt_len = len(txt) + 1 + (len(words[k + 1]) if k + 1 < len(words) else 0)
+    dur = times[k][1] - times[cur[0]][0]
+    if wd.endswith((".", "?", "!")) and len(txt) > 12:
+        flush()
+    elif (nxt_len > a.max_chars * 2 or dur > 6) and not (
+            # let a sentence that ends within two words finish in this cue instead of orphaning "with him."
+            nxt_len <= a.max_chars * 2 + 12 and dur < 6.5 and
+            any(words[j].endswith((".", "?", "!")) for j in range(k + 1, min(k + 3, len(words))))):
+        # too long: break after the last comma in the cue if there is one, else before a weak word
+        commas = [i for i, j in enumerate(cur[:-1]) if words[j].endswith((",", ";", ":"))]
+        if commas and commas[-1] >= 2:
+            flush(commas[-1] + 1)
+        else:
+            cut = len(cur)
+            while cut > 3 and norm(words[cur[cut - 1]]) in WEAK:
+                cut -= 1
+            flush(cut)
+    elif wd.endswith((",", ";", ":")) and len(txt) > a.max_chars * 1.1:
+        flush()
+flush()
+
+def two_lines(t):
+    if len(t) <= a.max_chars:
+        return t
+    ws = t.split(" "); best = None
+    for i in range(1, len(ws)):
+        l1, l2 = " ".join(ws[:i]), " ".join(ws[i:])
+        if len(l1) > a.max_chars + 4 or len(l2) > a.max_chars + 4:
+            continue
+        score = abs(len(l1) - len(l2)) - (12 if l1.endswith((",", ".", ";")) else 0) \
+            + (14 if norm(ws[i - 1]) in WEAK else 0)
+        if best is None or score < best[0]:
+            best = (score, l1 + "\n" + l2)
+    return best[1] if best else t
+
+def ts(s):
+    s = max(0.0, s); h = int(s // 3600); m = int(s % 3600 // 60); sec = s % 60
+    return "%02d:%02d:%06.3f" % (h, m, sec)
+
+end_limit = (a.end - a.start) if a.end else None
+out = []
+for n, c in enumerate(cues):
+    t0 = times[c[0]][0] - a.start
+    t1 = times[c[-1]][1] - a.start + 0.25
+    if n + 1 < len(cues):
+        t1 = min(t1, times[cues[n + 1][0]][0] - a.start - 0.04)
+    if end_limit:
+        t1 = min(t1, end_limit)
+    t1 = max(t1, t0 + 0.8)
+    out.append("%d\n%s --> %s\n%s\n" % (n + 1, ts(t0).replace(".", ","), ts(t1).replace(".", ","),
+                                       two_lines(" ".join(words[i] for i in c))))
+open(a.out, "w", encoding="utf-8").write("\n".join(out))
+print("wrote %d cues to %s" % (len(cues), a.out))

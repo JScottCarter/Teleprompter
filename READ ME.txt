@@ -1,0 +1,87 @@
+TELEPROMPTER
+============
+
+A strip that sits right under the webcam, follows your voice, and records every take.
+Nothing to install: it runs on Windows' own speech recognition and camera engine.
+
+START
+  Double-click "Teleprompter.bat" (in the Blender folder), or drag a script .txt onto it.
+  First run: the strip opens at the top of the big monitor with an orange arrow. Drag the strip until the arrow
+  points straight at the lens, drag an edge to resize (keep it narrow: 5 to 7 words a line), press Enter.
+
+RECORD A TAKE
+  The strip has buttons: Record (becomes Stop during a take) and Start over. Or use the keys:
+  Space / Ctrl+Alt+R   Record: the camera starts, a 3-2-1 countdown runs, then the words start.
+                       Just read. The words follow your voice; if you stop or ad-lib, they wait.
+  Esc / Ctrl+Alt+S     STOP. It keeps rolling 2 seconds, then saves.
+  Home / Ctrl+Alt+N    Start over from the top as a new take. The current take is saved first.
+  B                    Mark the take as bad (the file gets _BAD).   M / Ctrl+Alt+M  drop a marker.
+  The Ctrl+Alt keys work from any window. F8 / F10 / F9 do the same, but on this laptop they may need Fn.
+  Drag the strip to move it at any time, even mid-take.
+
+WHERE THE TAKES GO
+  Next to the script, in a "takes" folder: <name>_take_01.mp4, _take_02.mp4 ... (never overwritten).
+  takes_log.csv lists each take: length, the second the text started (trim the front there), how far you read,
+  BAD flag, markers.  T opens the folder.
+
+FOCUS MODE (F, on by default)
+  Shows one short phrase (2 to 3 words) at a time, big and centred right under the lens, with the next phrase dim
+  below it. Your eyes barely move, so on camera it looks like you are talking, not reading. F switches back to the
+  scrolling text. Phrases break at commas and full stops and at your {delivery notes}.
+
+FOLLOW MODES (V switches)
+  Voice   default. Listens on the Windows default microphone with Whisper (small.en) on the GPU, using the
+          tts\.venv Python and the model already in tts\hf-cache (offline). Takes about 10 s to load at start.
+          If that is missing it falls back to Windows speech, which is much weaker on a far camera mic.
+  Speed   steady words per minute; Up/Down change it (Ctrl+Up/Down from any window).
+  Manual  arrows, PgUp/PgDn (sentence), mouse wheel, or a presenter clicker.
+
+MICROPHONE
+  Voice follow uses the mic picked under "Voice follow mic" (default: the same mic as the recording).
+  The gold word runs slightly ahead of what was recognised, at your own pace, so it sits on the word you are
+  saying; it never runs into the next sentence before you get there. The recording uses the mic picked in the menu (Recording mic),
+  default = Windows default. AirPods work, but Windows records them at phone-call quality (16 kHz) and switches
+  their sound to call mode; the Samsung camera's mic usually sounds better in the video. Try both.
+
+LIGHT
+  Blackout   From Record until the take is saved, the strip's screen turns black (the strip stays on top), so the
+             monitor does not light you from below or show up as a bright reflection in glass behind you.
+             L keeps it black all the time. Right-click menu: turn it off for takes, or black out all screens.
+  Auto light (button in the Light check, or A while it is open): uses the screen behind the strip as a light.
+             Scans each ninth of the screen (black reference, then that area) and measures how it lights the left,
+             right, top and bottom of your face, glare on your glasses and reflections behind you. Then it sets
+             each area's brightness and warm/cool tint for the chosen style and locks white balance:
+               Cinematic  warm key from one side, cool fill, ~2.5:1      Natural  soft, ~1.5:1, true colour
+               Dramatic   ~4:1 side light                                Beauty   even, from above
+               Even       flat front light
+             Key side: the side the room already lights (default), or picture left / right.
+             "Apply style" reuses the last scan (about 15 s). Hold still and look at the lens during a scan;
+             it retakes if you move. The screen can only add light: if the room already lights your shadow side,
+             the report says which lamp to dim for more contrast. The result is used for
+             every take (menu: Screen light during takes; Camera back to automatic). Run it again when the room
+             light changes (daylight vs lamps). Exposure stays automatic: this camera's manual exposure is black.
+  K          Light check before you record: blacks out the screen, takes a camera snapshot, finds your face and
+             reports face brightness (aim 110 to 170 of 255), even light left/right, background brighter than you,
+             hot spots and reflections, centring and size in frame. Fix one thing, press Check again.
+
+OTHER KEYS
+  F1 or ?  all keys          O  open script     Ctrl+V  paste a script     E  edit the script
+  Ctrl +/- or Ctrl+wheel     text size          C  place under the camera  X  mirror text
+  P  camera framing preview (only between takes)  R  recording on/off       F11  click-through
+  Right-click (or the menu button) for camera, mic, countdown length, length warning, background.
+
+SCRIPTS
+  Plain text. Each line is a paragraph. ElevenLabs tags like [warmly] are hidden.
+  Delivery notes: {slight smile} shows as a small orange note before the next words; // shows a pause mark.
+  Neither is read or matched against your voice. Example: He called it {slight smile} slide rule technology
+  and: he was calm and thoughtful. // {turning point} I realized he wasn't attacking me.
+  The time estimate turns orange past the length warning (default 2:55, the Shorts limit).
+
+OTHER PROGRAMS
+  Anything that can send a window message can drive it: PostMessage(window, 0x8001, virtual-key, 0).
+
+FILES
+  Teleprompter.ps1  launcher (compiles Teleprompter.cs at start, about 2 seconds)
+  Teleprompter.cs   the app          recorder.ps1  camera recording helper
+  settings.json     your position, size, font and choices (delete it to start fresh)
+  error.log         only appears if something goes wrong

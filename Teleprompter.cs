@@ -1,0 +1,2827 @@
+// Teleprompter: a strip under the webcam that follows your voice and records each take.
+// Compiled at launch by Teleprompter.ps1 (Add-Type, C# 5). No installs, no network.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Speech.Recognition;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+
+namespace Prompter
+{
+    // ------------------------------------------------------------------ settings
+    public class Settings
+    {
+        public double Left = double.NaN, Top = double.NaN, Width = 760, Height = 300;
+        public double FontSize = 46;
+        public double BackOpacity = 1.0;
+        public double ReadingLine = 1.0;      // lines from the top of the strip (closest to the lens)
+        public string Mode = "voice";         // voice | speed | manual
+        public int Wpm = 150;
+        public int LeadIn = 3;                // seconds of countdown after recording starts
+        public int Tail = 3;                  // seconds kept rolling after the last word / stop (the edit keeps 1 s of it)
+        public bool Record = true;
+        public string Camera = "Samsung SlimFit Cam";
+        public string Quality = "1080";
+        public string Mic = "";               // recording mic; empty = Windows default
+        public string FollowMic = "";         // voice-follow mic; empty = same as the recording mic
+        public bool Mirror = false;
+        public bool Center = false;
+        public bool Focus = true;             // one short phrase at a time under the lens: your eyes barely move
+        public int FocusChars = 18;           // longest phrase in focus mode (about 2 to 3 words)
+        public int TargetSeconds = 175;       // 2:55, the Shorts limit including the end card
+        public string LastScript = "";
+        public double LastPos = 0;
+        public bool FirstRunDone = false;
+        public bool Blackout = false;         // keep the strip's screen black all the time (L)
+        public bool BlackoutTakes = true;     // black it out during takes and light checks: a bright monitor lights you from below and reflects in glass behind you
+        public bool BlackoutAll = false;      // ...and every other screen too
+        public bool ScreenLight = false;      // light your face with the screen behind the strip (set by Auto light)
+        public double[] PanelLevels = new double[9];
+        public string PanelTint = "#FFFFFF";
+        public string[] PanelColors = new string[0];   // per-area tint chosen by the lighting style
+        public string LightStyle = "cinematic";
+        public string KeySide = "auto";       // auto | left | right (side of the picture the key light comes from)
+        public double[] MapBase = new double[0];        // Auto light measurements, kept so styles can be switched
+        public double[] MapD = new double[0];
+        public bool[] MapUsable = new bool[0];
+        public string CamExposure = "auto";   // locked by Auto light so the picture does not drift during a take
+        public string CamWhiteBalance = "auto";
+
+        public static string PathFor(string dir) { return System.IO.Path.Combine(dir, "settings.json"); }
+        public static Settings Load(string dir)
+        {
+            try
+            {
+                string p = PathFor(dir);
+                if (File.Exists(p)) return new JavaScriptSerializer().Deserialize<Settings>(File.ReadAllText(p));
+            }
+            catch { }
+            return new Settings();
+        }
+        public void Save(string dir)
+        {
+            try { File.WriteAllText(PathFor(dir), new JavaScriptSerializer().Serialize(this)); } catch { }
+        }
+    }
+
+    // ------------------------------------------------------------------ script
+    public class Word
+    {
+        public string Text;        // as displayed (with punctuation)
+        public string Norm;        // for matching
+        public bool SentenceEnd, Comma, ParaEnd;
+        public string Cue;         // delivery note shown before this word, e.g. "slight smile" from {slight smile}
+        public bool PauseBefore;  // "//" in the script: a beat before this word
+    }
+
+    public static class ScriptParser
+    {
+        static readonly string[] Ones = { "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+            "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen" };
+        static readonly string[] Tens = { "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety" };
+
+        public static string Normalize(string w)
+        {
+            var sb = new StringBuilder();
+            foreach (char c in w.ToLowerInvariant())
+                if (char.IsLetterOrDigit(c)) sb.Append(c);
+            string s = sb.ToString();
+            int n;
+            if (s.Length > 0 && s.Length <= 2 && int.TryParse(s, out n))
+            {
+                if (n < 20) return Ones[n];
+                return Tens[n / 10] + (n % 10 == 0 ? "" : Ones[n % 10]);
+            }
+            return s;
+        }
+
+        public static List<Word> Parse(string text)
+        {
+            var words = new List<Word>();
+            text = text.Replace("\r\n", "\n").Replace('\r', '\n');
+            text = Regex.Replace(text, @"\[[^\]\n]*\]", " ");          // ElevenLabs audio tags like [warmly]
+            text = text.Replace('—', ' ').Replace(" - ", " ");      // dashes are not words
+            foreach (string rawPara in text.Split('\n'))
+            {
+                string para = rawPara.Trim();
+                if (para.Length == 0) continue;
+                Word last = null;
+                string cue = null; bool pause = false;
+                // {delivery notes} and // pauses are shown on the strip but never read or matched
+                foreach (string seg in Regex.Split(para, @"(\{[^}]*\}|//)"))
+                {
+                    if (seg == "//") { pause = true; continue; }
+                    if (seg.StartsWith("{") && seg.EndsWith("}"))
+                    {
+                        string c = seg.Substring(1, seg.Length - 2).Trim();
+                        if (c.Length > 0) cue = cue == null ? c : cue + ", " + c;
+                        continue;
+                    }
+                    foreach (string tok in Regex.Split(seg, @"\s+"))
+                    {
+                        if (tok.Length == 0) continue;
+                        string norm = Normalize(tok);
+                        if (norm.Length == 0)
+                        {   // lone punctuation: glue it to the previous word
+                            if (last != null) { last.Text += tok; Mark(last); }
+                            continue;
+                        }
+                        var w = new Word { Text = tok, Norm = norm, Cue = cue, PauseBefore = pause };
+                        cue = null; pause = false;
+                        Mark(w);
+                        words.Add(w);
+                        last = w;
+                    }
+                }
+                if (last != null) { last.ParaEnd = true; last.SentenceEnd = true; }
+            }
+            return words;
+        }
+
+        static void Mark(Word w)
+        {
+            string t = w.Text.TrimEnd('"', '”', '’', '\'', ')');
+            w.SentenceEnd = t.EndsWith(".") || t.EndsWith("?") || t.EndsWith("!") || t.EndsWith(":");
+            w.Comma = t.EndsWith(",") || t.EndsWith(";") || t.EndsWith("…");
+        }
+    }
+
+    // ------------------------------------------------------------------ voice alignment
+    public static class Aligner
+    {
+        public const int Window = 30;
+        const int Tail = 6;
+
+        public static double Sim(string a, string b)
+        {
+            if (a == b) return 1;
+            if (a.Length == 0 || b.Length == 0) return 0;
+            int[] prev = new int[b.Length + 1], cur = new int[b.Length + 1];
+            for (int j = 0; j <= b.Length; j++) prev[j] = j;
+            for (int i = 1; i <= a.Length; i++)
+            {
+                cur[0] = i;
+                for (int j = 1; j <= b.Length; j++)
+                    cur[j] = Math.Min(Math.Min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1));
+                var t = prev; prev = cur; cur = t;
+            }
+            return 1.0 - (double)prev[b.Length] / Math.Max(a.Length, b.Length);
+        }
+
+        static double Weight(string w) { return w.Length >= 4 ? 1.0 : 0.6; }
+
+        // Returns the new "next word to read" index, or -1 when nothing confident was found.
+        public static int Align(List<string> hyp, List<Word> words, int pos)
+        {
+            int n = hyp.Count, N = words.Count;
+            if (n == 0 || N == 0) return -1;
+            int k = Math.Min(Tail, n);
+            int bestJ = -1; double best = 0;
+            int lo = Math.Max(0, pos - 1), hi = Math.Min(N - 1, pos + Window);
+            for (int j = lo; j <= hi; j++)
+            {
+                // anchor: the last (or, if the last is still a partial word, second-to-last) heard word is script word j
+                double a1 = Sim(hyp[n - 1], words[j].Norm);
+                double a2 = n >= 2 ? Sim(hyp[n - 2], words[j].Norm) * 0.9 : 0;
+                if (Math.Max(a1, a2) < 0.7) continue;
+                int hEnd = a1 >= a2 ? n - 1 : n - 2;
+                double anchor = Math.Max(a1, a2) * Weight(words[j].Norm);
+                // A small anchor word ("the", "a", "and") only counts when the word before it in the script was
+                // heard right before it too. Otherwise a misheard phrase ("down the road" for "downstream") lets a
+                // later "the" pull the highlight ahead of the speaker.
+                if (words[j].Norm.Length < 4)
+                {
+                    bool joined = j > 0 && ((hEnd >= 1 && Sim(hyp[hEnd - 1], words[j - 1].Norm) >= 0.7) ||
+                                            (hEnd >= 2 && Sim(hyp[hEnd - 2], words[j - 1].Norm) >= 0.7));
+                    if (!joined) continue;
+                }
+                // Align the rest of the heard tail to the script before j, read backwards. Skipping a heard word is
+                // free (mishearings); skipping a script word costs, because the speaker does not skip words.
+                int m = Math.Min(j, k + 3);
+                int kk = Math.Min(k - 1, hEnd);
+                var dp = new double[kk + 1, m + 1];
+                double rest = 0;
+                for (int x = 0; x <= kk; x++)
+                    for (int y = 0; y <= m; y++)
+                    {
+                        if (x == 0 && y == 0) continue;
+                        double v = double.NegativeInfinity;
+                        if (x > 0) v = Math.Max(v, dp[x - 1, y]);                       // skip a heard word
+                        if (y > 0) v = Math.Max(v, dp[x, y - 1] - 0.35);                 // skip a script word
+                        if (x > 0 && y > 0)
+                        {
+                            Word s = words[j - y];
+                            double sim = Sim(hyp[hEnd - x], s.Norm);
+                            if (sim >= 0.7) v = Math.Max(v, dp[x - 1, y - 1] + sim * Weight(s.Norm));
+                        }
+                        dp[x, y] = v;
+                        if (v > rest) rest = v;
+                    }
+                double score = anchor + rest - 0.05 * Math.Max(0, j - pos - 1);
+                bool ok = score >= 1.5 || (score >= 0.9 && words[j].Norm.Length >= 5 && j - pos <= 2) ||
+                          (score >= 0.55 && j == pos);
+                if (ok && score > best) { best = score; bestJ = j; }
+            }
+            if (bestJ < 0) return -1;
+            return bestJ + 1;
+        }
+
+        // The recognizer listens for the script's own words (far more accurate than open dictation),
+        // with low-weight dictation alongside so ad-libs land there instead of being forced onto script words.
+        public static Grammar[] BuildGrammars(List<Word> words, double dictationWeight)
+        {
+            var list = new List<Grammar>();
+            var vocab = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var w in words)
+            {
+                string t = Regex.Replace(w.Text, @"[^\w'’\-]", "").Replace('’', '\'').Trim('\'', '-');
+                if (t.Length > 0) vocab.Add(t);
+            }
+            if (vocab.Count > 0)
+            {
+                var gb = new GrammarBuilder(new GrammarBuilder(new Choices(vocab.ToArray())), 1, 60);
+                gb.Culture = new CultureInfo("en-US");
+                var g = new Grammar(gb) { Name = "script", Weight = 1f };
+                list.Add(g);
+            }
+            if (dictationWeight > 0)
+                list.Add(new DictationGrammar { Name = "dictation", Weight = (float)dictationWeight });
+            return list.ToArray();
+        }
+
+        public static List<string> Tokens(string text)
+        {
+            var list = new List<string>();
+            foreach (string t in Regex.Split(text ?? "", @"\s+"))
+            {
+                string n = ScriptParser.Normalize(t);
+                if (n.Length > 0) list.Add(n);
+            }
+            return list;
+        }
+    }
+
+    // ------------------------------------------------------------------ recorder (child process)
+    public class Recorder
+    {
+        Process proc;
+        readonly Queue<Action<string>> pending = new Queue<Action<string>>();
+        readonly Dispatcher ui;
+        readonly string script;
+        public string InitCamera;      // camera the recorder has open, null when closed
+        public bool Busy { get { lock (pending) return pending.Count > 0; } }
+
+        public Recorder(Dispatcher ui, string recorderScript) { this.ui = ui; script = recorderScript; }
+
+        void EnsureProcess()
+        {
+            if (proc != null && !proc.HasExited) return;
+            lock (pending) pending.Clear();
+            InitCamera = null;
+            var psi = new ProcessStartInfo("powershell.exe",
+                "-NoProfile -STA -ExecutionPolicy Bypass -File \"" + script + "\"");
+            psi.UseShellExecute = false; psi.CreateNoWindow = true;
+            psi.RedirectStandardInput = true; psi.RedirectStandardOutput = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            proc = Process.Start(psi);
+            var p = proc;
+            var th = new Thread(() =>
+            {
+                string line;
+                bool ready = false;
+                try
+                {
+                    while ((line = p.StandardOutput.ReadLine()) != null)
+                    {
+                        if (!ready && line == "ready") { ready = true; continue; }
+                        Action<string> cb = null;
+                        lock (pending) if (pending.Count > 0) cb = pending.Dequeue();
+                        if (cb != null) { string l = line; ui.BeginInvoke(new Action(() => cb(l))); }
+                    }
+                }
+                catch { }
+                // process died: fail anything still waiting
+                lock (pending)
+                    while (pending.Count > 0) { var cb = pending.Dequeue(); ui.BeginInvoke(new Action(() => cb("err recorder stopped"))); }
+            });
+            th.IsBackground = true; th.Start();
+        }
+
+        public void Send(string cmd, Action<string> cb)
+        {
+            try
+            {
+                EnsureProcess();
+                lock (pending) pending.Enqueue(cb ?? (s => { }));
+                proc.StandardInput.WriteLine(cmd);
+                proc.StandardInput.Flush();
+            }
+            catch (Exception ex) { if (cb != null) cb("err " + ex.Message); }
+        }
+
+        public void Quit()
+        {
+            try
+            {
+                if (proc != null && !proc.HasExited)
+                {
+                    proc.StandardInput.WriteLine("quit"); proc.StandardInput.Flush();
+                    if (!proc.WaitForExit(4000)) proc.Kill();
+                }
+            }
+            catch { }
+        }
+    }
+
+    // ------------------------------------------------------------------ voice look-ahead
+    // Recognition confirms a word about half a second after it is spoken. While the speaker is talking, the shown
+    // position runs ahead of the last confirmed word at their own measured pace, never past the end of the
+    // current sentence and never more than MaxAhead words, and it stops when they stop.
+    public class Predictor
+    {
+        public double LagComp = 0.5;   // seconds between saying a word and it being confirmed
+        public double MaxAhead = 3.5;
+        public int Heard;              // next word after the last confirmed one
+        double heardAt, shown, rate = 2.5, talkClock, lastT = -1;
+        bool talking; double talkStopAt = -1;
+        readonly List<double[]> samples = new List<double[]>();   // [talkClock, Heard]
+        List<Word> words;
+
+        public void Reset(List<Word> w, int at, double t)
+        {
+            words = w; Heard = at; heardAt = t; shown = at; samples.Clear(); talkClock = 0; lastT = t;
+            talking = false; talkStopAt = t;
+        }
+
+        public void Vad(bool on, double t)
+        {
+            Advance(t);
+            if (talking && !on) talkStopAt = t;
+            // speaking again after a pause that ended a sentence: they are on the next sentence now
+            if (!talking && on && words != null)
+            {
+                int end = SentenceEndFrom(Heard);
+                if (shown >= end && t - talkStopAt >= 0.15 && end + 1 < words.Count) { crossFrom = end + 1; resumeAt = t; }
+            }
+            talking = on;
+        }
+
+        int crossFrom = -1; double resumeAt;
+        int SentenceEndFrom(int i)
+        {
+            while (i < words.Count && !words[i].SentenceEnd) i++;
+            return Math.Min(i, words.Count - 1);
+        }
+
+        public void Confirm(int next, double t)
+        {
+            Advance(t);
+            if (next <= Heard) return;
+            Heard = next; heardAt = t;
+            samples.Add(new[] { talkClock, (double)Heard });
+            // pace over roughly the last 6 seconds of actual talking
+            double[] old = null;
+            foreach (var s in samples) if (talkClock - s[0] <= 6) { old = s; break; }
+            if (old != null && talkClock - old[0] > 1.5)
+                rate = Math.Max(1.4, Math.Min(5, (Heard - old[1]) / (talkClock - old[0])));
+            while (samples.Count > 60) samples.RemoveAt(0);
+        }
+
+        void Advance(double t)
+        {
+            if (lastT >= 0 && talking) talkClock += t - lastT;
+            lastT = t;
+        }
+
+        public double Shown(double t)
+        {
+            Advance(t);
+            if (words == null || words.Count == 0) return Heard;
+            double since = (talking ? t : Math.Max(heardAt, talkStopAt)) - heardAt;
+            double ahead = Math.Min(MaxAhead, rate * Math.Max(0, since + LagComp));
+            // do not run into the next sentence before the speaker is confirmed there,
+            // unless they paused at the sentence end and started speaking again
+            int limit = SentenceEndFrom(Heard);
+            double target = Math.Min(Heard + ahead, limit + 0.99);
+            if (crossFrom > Heard && crossFrom == limit + 1)
+            {
+                double into = rate * Math.Max(0, (talking ? t : talkStopAt) - resumeAt + LagComp);
+                target = Math.Max(target, Math.Min(crossFrom + Math.Min(MaxAhead, into), SentenceEndFrom(crossFrom) + 0.99));
+            }
+            else crossFrom = -1;
+            if (target > shown) shown = target;
+            if (shown < Heard) shown = Heard;
+            return shown;
+        }
+    }
+
+    // ------------------------------------------------------------------ light check
+    public class LightReport
+    {
+        public int W, H;
+        public Int32Rect Face = Int32Rect.Empty;
+        public double FaceMean = -1, SideRatio = 1, BackMean, Clipped;
+        public List<Int32Rect> HotSpots = new List<Int32Rect>();
+        public List<string> Good = new List<string>(), Fix = new List<string>();
+    }
+
+    // ------------------------------------------------------------------ lighting styles for the screen panel
+    public class LightStyle
+    {
+        public string Id, Name, About;
+        public double KeyFill, TopBottom, FaceRoom, SkinRB;   // targets: key/fill side, top/bottom, face vs room, skin red/blue
+        public string KeyTint, FillTint;
+        public static readonly LightStyle[] All =
+        {
+            new LightStyle { Id = "cinematic", Name = "Cinematic", About = "warm key from one side, soft cool fill, about 2.5:1 (portrait / YouTube look)",
+                KeyFill = 2.5, TopBottom = 1.2, FaceRoom = 1.9, SkinRB = 1.7, KeyTint = "#FFE4C8", FillTint = "#D2E2FF" },
+            new LightStyle { Id = "natural", Name = "Natural", About = "soft window-like light, 1.5:1, true colour",
+                KeyFill = 1.5, TopBottom = 1.12, FaceRoom = 1.75, SkinRB = 1.55, KeyTint = "#FFF1E4", FillTint = "#F2F5FF" },
+            new LightStyle { Id = "dramatic", Name = "Dramatic", About = "strong side light, about 4:1, deep shadow side",
+                KeyFill = 4.0, TopBottom = 1.2, FaceRoom = 1.9, SkinRB = 1.7, KeyTint = "#FFDDBE", FillTint = "#C8DAFF" },
+            new LightStyle { Id = "beauty", Name = "Beauty", About = "even left/right, light from above, flattering and bright",
+                KeyFill = 1.0, TopBottom = 1.3, FaceRoom = 1.85, SkinRB = 1.6, KeyTint = "#FFF0E2", FillTint = "#FFF0E2" },
+            new LightStyle { Id = "even", Name = "Even", About = "flat front light (the first Auto light)",
+                KeyFill = 1.0, TopBottom = 1.0, FaceRoom = 1.7, SkinRB = 1.55, KeyTint = "#FFFFFF", FillTint = "#FFFFFF" },
+        };
+        public static LightStyle Get(string id) { return All.FirstOrDefault(s => s.Id == id) ?? All[0]; }
+    }
+
+    // Linear model of how each screen area lights the four face zones (image-left, image-right, top, bottom),
+    // all divided by the room's brightness so the camera's auto exposure cancels out.
+    public static class LightPlanner
+    {
+        public static double Lum(string hex)
+        {
+            try { var c = (Color)ColorConverter.ConvertFromString(hex); return (0.299 * c.R + 0.587 * c.G + 0.114 * c.B) / 255.0; } catch { return 1; }
+        }
+
+        // keyZone: 0 = image-left side of the face is the key, 1 = image-right
+        public static double[] Predict(double[] baseZ, double[] d, double[] eff)
+        {
+            var z = (double[])baseZ.Clone();
+            for (int i = 0; i < eff.Length; i++) for (int j = 0; j < 4; j++) z[j] += eff[i] * d[i * 4 + j];
+            return z;
+        }
+
+        public static double Cost(double[] z, LightStyle st, int keyZone, double[] lv)
+        {
+            double key = Math.Max(0.01, z[keyZone]), fill = Math.Max(0.01, z[1 - keyZone]);
+            double fr = (z[0] + z[1]) / 2, tb = Math.Max(0.01, z[2]) / Math.Max(0.01, z[3]);
+            // Priorities: 1. a well-lit face (under-lit costs three times more than over-lit), 2. the style's
+            // key:fill shape, never flatter than about 1.15:1 for a shaped style, 3. top:bottom.
+            double ex = Math.Log(Math.Max(0.01, fr) / st.FaceRoom);
+            double c = (ex < 0 ? 12 : 4) * Sq(ex);
+            double r = key / fill;
+            c += 2 * Sq(Math.Log(r / st.KeyFill));
+            if (st.KeyFill > 1.3 && r < 1.15) c += 6 * Sq(Math.Log(r / 1.15));
+            c += 1.5 * Sq(Math.Log(tb / st.TopBottom));
+            foreach (var v in lv) c += 0.004 * v;          // prefer less screen light when it makes no difference
+            return c;
+        }
+        static double Sq(double x) { return x * x; }
+
+        public static double[] Plan(double[] baseZ, double[] d, bool[] usable, LightStyle st, int keyZone, out string[] tints)
+        {
+            int n = usable.Length;
+            tints = new string[n];
+            var f = new double[n];
+            for (int i = 0; i < n; i++)
+            {
+                bool isKey = d[i * 4 + keyZone] >= d[i * 4 + 1 - keyZone];
+                tints[i] = isKey ? st.KeyTint : st.FillTint;
+                f[i] = Lum(tints[i]);
+            }
+            double[] best = null; double bestC = double.MaxValue;
+            var starts = new List<double[]>();
+            starts.Add(new double[n]);
+            starts.Add(Enumerable.Range(0, n).Select(i => usable[i] ? 0.5 : 0).ToArray());
+            starts.Add(Enumerable.Range(0, n).Select(i => usable[i] ? 1.0 : 0).ToArray());
+            starts.Add(Enumerable.Range(0, n).Select(i => usable[i] && d[i * 4 + keyZone] >= d[i * 4 + 1 - keyZone] ? 1.0 : 0).ToArray());
+            foreach (var s0 in starts)
+            {
+                var lv = (double[])s0.Clone();
+                Func<double> eval = () => Cost(Predict(baseZ, d, lv.Select((v, i) => v * f[i]).ToArray()), st, keyZone, lv);
+                double c = eval();
+                for (int pass = 0; pass < 40; pass++)
+                {
+                    bool improved = false;
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (!usable[i]) { lv[i] = 0; continue; }
+                        double keep = lv[i], bestV = keep, bc = c;
+                        for (int k = 0; k <= 20; k++)
+                        {
+                            lv[i] = k / 20.0; double cc = eval();
+                            if (cc < bc - 1e-9) { bc = cc; bestV = lv[i]; }
+                        }
+                        lv[i] = bestV;
+                        if (bc < c - 1e-9) { c = bc; improved = true; }
+                    }
+                    if (!improved) break;
+                }
+                if (c < bestC) { bestC = c; best = lv; }
+            }
+            return best;
+        }
+
+        public static string Describe(double[] z, int keyZone)
+        {
+            double key = z[keyZone], fill = z[1 - keyZone];
+            return string.Format("key:fill {0:0.0}:1, top:bottom {1:0.00}, face {2:0.00}x the room", key / Math.Max(0.01, fill),
+                z[2] / Math.Max(0.01, z[3]), (z[0] + z[1]) / 2);
+        }
+    }
+
+    public class LightMeas
+    {
+        public double FaceY, FaceR, FaceG, FaceB;   // skin area of the face box, 0..255
+        public double[] Zone = new double[4];         // skin luminance: image-left half, image-right half, top half, bottom half
+        public int Glare;                           // near-white pixels in the eye band (glasses reflections)
+        public double[] Cells;                      // 32 x 18 luminance grid of the whole frame
+        public int W, H;
+    }
+
+    public static class LightCheckAnalysis
+    {
+        public const int GX = 32, GY = 18;
+
+        public static LightMeas Measure(string jpg, Int32Rect face)
+        {
+            var src = new BitmapImage();
+            src.BeginInit(); src.CacheOption = BitmapCacheOption.OnLoad; src.StreamSource = new MemoryStream(File.ReadAllBytes(jpg)); src.EndInit();
+            var bgr = new FormatConvertedBitmap(src, PixelFormats.Bgr32, null, 0);
+            int W = bgr.PixelWidth, H = bgr.PixelHeight;
+            var px = new byte[W * H * 4];
+            bgr.CopyPixels(px, W * 4, 0);
+            var m = new LightMeas { W = W, H = H, Cells = new double[GX * GY] };
+            var cn = new int[GX * GY];
+            int sx0 = face.X + face.Width / 5, sx1 = face.X + face.Width * 4 / 5, sy0 = face.Y + face.Height / 4, sy1 = face.Y + face.Height * 4 / 5;
+            int ey0 = face.Y + face.Height / 5, ey1 = face.Y + face.Height * 3 / 5;   // eye / glasses band
+            double sr = 0, sg = 0, sb = 0; long ns = 0;
+            var zs = new double[4]; var zn = new int[4]; int zmx = (sx0 + sx1) / 2, zmy = (sy0 + sy1) / 2;
+            for (int y = 0; y < H; y += 2)
+                for (int x = 0; x < W; x += 2)
+                {
+                    int o = (y * W + x) * 4; double b = px[o], g = px[o + 1], r = px[o + 2];
+                    double lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                    int c = (y * GY / H) * GX + (x * GX / W); m.Cells[c] += lum; cn[c]++;
+                    if (x >= sx0 && x < sx1 && y >= sy0 && y < sy1)
+                    {
+                        sr += r; sg += g; sb += b; ns++;
+                        int zh = x < zmx ? 0 : 1, zv = y < zmy ? 2 : 3;
+                        zs[zh] += lum; zn[zh]++; zs[zv] += lum; zn[zv]++;
+                    }
+                    if (x >= face.X && x < face.X + face.Width && y >= ey0 && y < ey1 && lum >= 245) m.Glare++;
+                }
+            for (int i = 0; i < m.Cells.Length; i++) m.Cells[i] /= Math.Max(1, cn[i]);
+            for (int z = 0; z < 4; z++) m.Zone[z] = zs[z] / Math.Max(1, zn[z]);
+            if (ns > 0) { m.FaceR = sr / ns; m.FaceG = sg / ns; m.FaceB = sb / ns; m.FaceY = 0.299 * m.FaceR + 0.587 * m.FaceG + 0.114 * m.FaceB; }
+            return m;
+        }
+
+        static bool Background(LightMeas a, Int32Rect face, int i, int j)
+        {
+            int cx = (i * a.W / GX) + a.W / GX / 2, cy = (j * a.H / GY) + a.H / GY / 2;
+            int ex0 = face.X - face.Width, ex1 = face.X + face.Width * 2, ey0 = face.Y - face.Height / 3;
+            return !(cx >= ex0 && cx <= ex1 && cy >= ey0);      // not face or body
+        }
+
+        public static double RoomLevel(LightMeas a, Int32Rect face)
+        {
+            var v = new List<double>();
+            for (int j = 0; j < GY; j++) for (int i = 0; i < GX; i++) if (Background(a, face, i, j)) v.Add(a.Cells[j * GX + i]);
+            if (v.Count == 0) return 1;
+            v.Sort(); return Math.Max(1, v[v.Count / 2]);
+        }
+
+        public static double FaceToRoom(LightMeas a, Int32Rect face) { return a.FaceY / RoomLevel(a, face); }
+
+        // Biggest relative brightening of one background cell beyond the room's overall change (auto exposure
+        // moves everything together, a reflection moves one spot): 0.35 = that spot got 35% brighter than the rest.
+        public static double Reflection(LightMeas a, LightMeas b, Int32Rect face)
+        {
+            double ra = RoomLevel(a, face), rb = RoomLevel(b, face);
+            var d = new List<double>(); double max = 0;
+            for (int j = 0; j < GY; j++)
+                for (int i = 0; i < GX; i++)
+                {
+                    if (!Background(a, face, i, j)) continue;
+                    double v = b.Cells[j * GX + i] / rb - a.Cells[j * GX + i] / ra;
+                    d.Add(v); if (v > max) max = v;
+                }
+            if (d.Count == 0) return 0;
+            d.Sort();
+            return max - d[d.Count / 2];
+        }
+        static string Where(double cx, double cy)
+        {
+            string v = cy < 0.33 ? "top" : cy > 0.66 ? "bottom" : "middle";
+            string h = cx < 0.33 ? "left" : cx > 0.66 ? "right" : "centre";
+            return v == "middle" && h == "centre" ? "centre" : v + " " + h;
+        }
+
+        // faces: "x,y,w,h;..." in image pixels (from the recorder's Windows face detector)
+        public static LightReport Analyze(string jpg, string faces, double wantSide = 1.0, string styleName = null)
+        {
+            var r = new LightReport();
+            var src = new BitmapImage();
+            src.BeginInit(); src.CacheOption = BitmapCacheOption.OnLoad; src.StreamSource = new MemoryStream(File.ReadAllBytes(jpg)); src.EndInit();
+            var gray = new FormatConvertedBitmap(src, PixelFormats.Gray8, null, 0);
+            int W = gray.PixelWidth, H = gray.PixelHeight; r.W = W; r.H = H;
+            var px = new byte[W * H];
+            gray.CopyPixels(px, W, 0);
+
+            // biggest face
+            foreach (var f in (faces ?? "").Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var p = f.Split(',').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray();
+                if (p.Length == 4 && p[2] * p[3] > r.Face.Width * r.Face.Height) r.Face = new Int32Rect(p[0], p[1], p[2], p[3]);
+            }
+
+            long clip = 0; double sumBack = 0; long nBack = 0;
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++)
+                {
+                    byte v = px[y * W + x];
+                    if (v >= 250) clip++;
+                    bool inFace = !r.Face.IsEmpty && x >= r.Face.X && x < r.Face.X + r.Face.Width && y >= r.Face.Y && y < r.Face.Y + r.Face.Height;
+                    if (!inFace) { sumBack += v; nBack++; }
+                }
+            r.Clipped = 100.0 * clip / (W * H);
+            r.BackMean = nBack > 0 ? sumBack / nBack : 0;
+
+            if (!r.Face.IsEmpty)
+            {
+                // skin only: the middle of the face box (skips hair, glasses frames are thin)
+                int fx0 = r.Face.X + r.Face.Width / 5, fx1 = r.Face.X + r.Face.Width * 4 / 5;
+                int fy0 = r.Face.Y + r.Face.Height / 4, fy1 = r.Face.Y + r.Face.Height * 4 / 5;
+                double sl = 0, sr = 0; long nl = 0, nr = 0; int mid = (fx0 + fx1) / 2;
+                for (int y = Math.Max(0, fy0); y < Math.Min(H, fy1); y++)
+                    for (int x = Math.Max(0, fx0); x < Math.Min(W, fx1); x++)
+                    {
+                        byte v = px[y * W + x];
+                        if (x < mid) { sl += v; nl++; } else { sr += v; nr++; }
+                    }
+                double ml = nl > 0 ? sl / nl : 0, mr = nr > 0 ? sr / nr : 0;
+                r.FaceMean = (sl + sr) / Math.Max(1, nl + nr);
+                r.SideRatio = Math.Max(ml, mr) / Math.Max(1, Math.Min(ml, mr));
+
+                if (r.FaceMean < 85) r.Fix.Add(string.Format("Your face is dark ({0:0}/255; aim for 110 to 170). Add soft light from the front: a lamp behind or beside the monitor, or bounced off the wall behind it.", r.FaceMean));
+                else if (r.FaceMean < 105) r.Fix.Add(string.Format("Your face is a little dark ({0:0}/255; aim for 110 to 170). A bit more light from the front would help.", r.FaceMean));
+                else if (r.FaceMean > 185) r.Fix.Add(string.Format("Your face is very bright ({0:0}/255). Dim or diffuse the light in front of you.", r.FaceMean));
+                else r.Good.Add(string.Format("Face brightness {0:0}/255: good.", r.FaceMean));
+
+                string fromSide = (sl / Math.Max(1, nl)) > (sr / Math.Max(1, nr)) ? "picture-left (your right)" : "picture-right (your left)";
+                if (wantSide > 1.3)
+                {   // a shaped style wants one side brighter: judge against the style, not against flat light
+                    if (r.SideRatio < wantSide * 0.6) r.Fix.Add(string.Format("Side light is {0:0.0}:1, flatter than the {1} style's {2:0.0}:1. A stronger key lamp on one side adds shape.", r.SideRatio, styleName, wantSide));
+                    else if (r.SideRatio > wantSide * 1.6) r.Fix.Add(string.Format("Side light is {0:0.0}:1, harsher than the {1} style's {2:0.0}:1. Soften or move the key lamp more in front.", r.SideRatio, styleName, wantSide));
+                    else r.Good.Add(string.Format("Side light {0:0.0}:1 from the {1}: fits the {2} style.", r.SideRatio, fromSide, styleName));
+                }
+                else if (r.SideRatio > 1.6) r.Fix.Add(string.Format("One side of your face is {0:0.0}x brighter than the other: the light comes from the {1}. Move it more in front of you.", r.SideRatio, fromSide));
+                else r.Good.Add("Even light across your face.");
+
+                if (r.BackMean > r.FaceMean * 1.25) r.Fix.Add(string.Format("The background ({0:0}) is brighter than your face ({1:0}). The camera exposes for the room and leaves you dark.", r.BackMean, r.FaceMean));
+
+                double cx = (r.Face.X + r.Face.Width / 2.0) / W, faceH = (double)r.Face.Height / H, top = (double)r.Face.Y / H;
+                if (cx < 0.38 || cx > 0.62) r.Fix.Add(string.Format("You sit {0:0}% across the frame. Centre yourself, or turn the camera toward you.", cx * 100));
+                else r.Good.Add("You are centred.");
+                if (faceH < 0.17) r.Fix.Add(string.Format("Your face is only {0:0}% of the frame height. Sit closer to the camera (about 20 to 30% looks like a conversation).", faceH * 100));
+                if (top < 0.06) r.Fix.Add("Your head is near the top edge. Tilt the camera up slightly.");
+            }
+            else r.Fix.Add("No face found. Check that you are in the shot and facing the camera.");
+
+            // hot spots: 32 x 18 grid, cells mostly at or near white, merged into blobs
+            int gx = 32, gy = 18; var hot = new bool[gx, gy];
+            for (int j = 0; j < gy; j++)
+                for (int i = 0; i < gx; i++)
+                {
+                    int x0 = i * W / gx, x1 = (i + 1) * W / gx, y0 = j * H / gy, y1 = (j + 1) * H / gy; long n = 0, b = 0;
+                    for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) { n++; if (px[y * W + x] >= 235) b++; }
+                    hot[i, j] = b > n * 0.25;
+                }
+            var seen = new bool[gx, gy];
+            var spots = new List<string>();
+            for (int j = 0; j < gy; j++)
+                for (int i = 0; i < gx; i++)
+                {
+                    if (!hot[i, j] || seen[i, j]) continue;
+                    int minx = i, maxx = i, miny = j, maxy = j, cells = 0;
+                    var stack = new Stack<int[]>(); stack.Push(new[] { i, j }); seen[i, j] = true;
+                    while (stack.Count > 0)
+                    {
+                        var c = stack.Pop(); cells++;
+                        minx = Math.Min(minx, c[0]); maxx = Math.Max(maxx, c[0]); miny = Math.Min(miny, c[1]); maxy = Math.Max(maxy, c[1]);
+                        foreach (var d in new[] { new[] { 1, 0 }, new[] { -1, 0 }, new[] { 0, 1 }, new[] { 0, -1 } })
+                        {
+                            int a = c[0] + d[0], b2 = c[1] + d[1];
+                            if (a >= 0 && a < gx && b2 >= 0 && b2 < gy && hot[a, b2] && !seen[a, b2]) { seen[a, b2] = true; stack.Push(new[] { a, b2 }); }
+                        }
+                    }
+                    var rect = new Int32Rect(minx * W / gx, miny * H / gy, (maxx - minx + 1) * W / gx, (maxy - miny + 1) * H / gy);
+                    if (!r.Face.IsEmpty && rect.X < r.Face.X + r.Face.Width && rect.X + rect.Width > r.Face.X &&
+                        rect.Y < r.Face.Y + r.Face.Height && rect.Y + rect.Height > r.Face.Y) continue;   // shine on the face is handled above
+                    r.HotSpots.Add(rect);
+                    string wh = Where((rect.X + rect.Width / 2.0) / W, (rect.Y + rect.Height / 2.0) / H);
+                    if (!spots.Contains(wh)) spots.Add(wh);
+                }
+            if (spots.Count > 0)
+                r.Fix.Add(string.Format("Bright spot{0} at the {1}. If it is the monitor or a lamp reflecting in glass, black out the screen (L), tilt or cover the glass, or move the lamp out of the shot.",
+                    r.HotSpots.Count > 1 ? "s" : "", string.Join(" and the ", spots)));
+            if (r.HotSpots.Count == 0) r.Good.Add("No hot spots or reflections in the background.");
+            if (r.Clipped > 2) r.Fix.Add(string.Format("{0:0.0}% of the picture is pure white.", r.Clipped));
+            return r;
+        }
+    }
+
+    // ------------------------------------------------------------------ microphone (Windows waveIn, no installs)
+    public class MicCapture
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct WAVEFORMATEX { public ushort wFormatTag, nChannels; public uint nSamplesPerSec, nAvgBytesPerSec; public ushort nBlockAlign, wBitsPerSample, cbSize; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct WAVEHDR { public IntPtr lpData; public uint dwBufferLength, dwBytesRecorded; public IntPtr dwUser; public uint dwFlags, dwLoops; public IntPtr lpNext, reserved; }
+        [DllImport("winmm.dll")] static extern int waveInOpen(out IntPtr h, int dev, ref WAVEFORMATEX f, IntPtr cb, IntPtr inst, int flags);
+        [DllImport("winmm.dll")] static extern int waveInPrepareHeader(IntPtr h, IntPtr hdr, int size);
+        [DllImport("winmm.dll")] static extern int waveInUnprepareHeader(IntPtr h, IntPtr hdr, int size);
+        [DllImport("winmm.dll")] static extern int waveInAddBuffer(IntPtr h, IntPtr hdr, int size);
+        [DllImport("winmm.dll")] static extern int waveInStart(IntPtr h);
+        [DllImport("winmm.dll")] static extern int waveInReset(IntPtr h);
+        [DllImport("winmm.dll")] static extern int waveInClose(IntPtr h);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct WAVEINCAPS { public ushort wMid, wPid; public uint vDriverVersion; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szPname; public uint dwFormats; public ushort wChannels, wReserved1; }
+        [DllImport("winmm.dll")] static extern int waveInGetNumDevs();
+        [DllImport("winmm.dll", CharSet = CharSet.Unicode)] static extern int waveInGetDevCapsW(IntPtr id, ref WAVEINCAPS caps, int size);
+
+        public static List<string> DeviceNames()
+        {
+            var list = new List<string>();
+            int n = waveInGetNumDevs();
+            for (int i = 0; i < n; i++)
+            {
+                var c = new WAVEINCAPS();
+                list.Add(waveInGetDevCapsW(new IntPtr(i), ref c, Marshal.SizeOf(typeof(WAVEINCAPS))) == 0 ? c.szPname : "?");
+            }
+            return list;
+        }
+
+        // waveIn names are cut to 31 characters, so match by prefix either way. -1 = Windows default.
+        public static int Find(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return -1;
+            var names = DeviceNames();
+            for (int i = 0; i < names.Count; i++)
+                if (name.StartsWith(names[i], StringComparison.OrdinalIgnoreCase) || names[i].StartsWith(name, StringComparison.OrdinalIgnoreCase)) return i;
+            return -1;
+        }
+
+        public int Device = -1;
+        public event Action<byte[]> Data;
+        public long Bytes;          // total captured, for diagnostics
+        public string Error;
+        volatile bool running;
+        Thread thread;
+
+        public void Start()
+        {
+            running = true;
+            thread = new Thread(Loop) { IsBackground = true, Name = "mic" };
+            thread.Start();
+        }
+        public void Stop() { running = false; }
+
+        void Loop()
+        {
+            var fmt = new WAVEFORMATEX { wFormatTag = 1, nChannels = 1, nSamplesPerSec = 16000, nAvgBytesPerSec = 32000, nBlockAlign = 2, wBitsPerSample = 16 };
+            IntPtr h;
+            int err = waveInOpen(out h, Device, ref fmt, IntPtr.Zero, IntPtr.Zero, 0);   // -1 = Windows default mic
+            if (err != 0) { Error = "waveInOpen failed (" + err + ")"; return; }
+            const int N = 6, BYTES = 3200;   // 100 ms buffers
+            int hsz = Marshal.SizeOf(typeof(WAVEHDR));
+            var hdrs = new IntPtr[N];
+            for (int i = 0; i < N; i++)
+            {
+                hdrs[i] = Marshal.AllocHGlobal(hsz);
+                var w = new WAVEHDR { lpData = Marshal.AllocHGlobal(BYTES), dwBufferLength = BYTES };
+                Marshal.StructureToPtr(w, hdrs[i], false);
+                waveInPrepareHeader(h, hdrs[i], hsz);
+                waveInAddBuffer(h, hdrs[i], hsz);
+            }
+            waveInStart(h);
+            try
+            {
+                while (running)
+                {
+                    bool any = false;
+                    for (int i = 0; i < N; i++)
+                    {
+                        var w = (WAVEHDR)Marshal.PtrToStructure(hdrs[i], typeof(WAVEHDR));
+                        if ((w.dwFlags & 1) == 0) continue;   // WHDR_DONE
+                        any = true;
+                        var bytes = new byte[w.dwBytesRecorded];
+                        Marshal.Copy(w.lpData, bytes, 0, bytes.Length);
+                        waveInUnprepareHeader(h, hdrs[i], hsz);
+                        w.dwFlags = 0; w.dwBytesRecorded = 0;
+                        Marshal.StructureToPtr(w, hdrs[i], false);
+                        waveInPrepareHeader(h, hdrs[i], hsz);
+                        waveInAddBuffer(h, hdrs[i], hsz);
+                        Bytes += bytes.Length;
+                        var d = Data; if (d != null && bytes.Length > 0) d(bytes);
+                    }
+                    if (!any) Thread.Sleep(15);
+                }
+            }
+            finally
+            {
+                waveInReset(h);
+                for (int i = 0; i < N; i++)
+                {
+                    waveInUnprepareHeader(h, hdrs[i], hsz);
+                    var w = (WAVEHDR)Marshal.PtrToStructure(hdrs[i], typeof(WAVEHDR));
+                    Marshal.FreeHGlobal(w.lpData); Marshal.FreeHGlobal(hdrs[i]);
+                }
+                waveInClose(h);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Whisper helper process (tts venv, GPU)
+    public class WhisperFollower
+    {
+        Process proc; MicCapture mic; Stream input;
+        readonly string py, script, hfHome;
+        public event Action<string> Line;
+        public int Device = -1;
+        public WhisperFollower(string py, string script, string hfHome) { this.py = py; this.script = script; this.hfHome = hfHome; }
+
+        public void Start()
+        {
+            var psi = new ProcessStartInfo(py, "-u \"" + script + "\"");
+            psi.UseShellExecute = false; psi.CreateNoWindow = true;
+            psi.RedirectStandardInput = true; psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
+            psi.EnvironmentVariables["HF_HOME"] = hfHome;
+            psi.EnvironmentVariables["HF_HUB_OFFLINE"] = "1";
+            psi.EnvironmentVariables["TRANSFORMERS_OFFLINE"] = "1";
+            proc = Process.Start(psi);
+            input = proc.StandardInput.BaseStream;
+            var p = proc;
+            new Thread(() =>
+            {
+                string l;
+                try { while ((l = p.StandardOutput.ReadLine()) != null) { var h = Line; if (h != null) h(l); } } catch { }
+                var h2 = Line; if (h2 != null && proc == p) h2("exited");
+            }) { IsBackground = true }.Start();
+            new Thread(() => { try { while (p.StandardError.ReadLine() != null) { } } catch { } }) { IsBackground = true }.Start();
+            // the mic is opened only for takes (Listen): an open AirPods mic puts them in call mode, which
+            // silences other audio on the AirPods (a video played between takes would have no sound)
+        }
+
+        public bool Listening { get { return mic != null; } }
+
+        static void MicLog(string s)
+        {
+            try { File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_mic.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " " + s + Environment.NewLine); } catch { }
+        }
+
+        public void Listen(bool on)
+        {
+            if (on && mic == null)
+            {
+                mic = new MicCapture { Device = Device };
+                mic.Data += bytes => { try { input.Write(bytes, 0, bytes.Length); input.Flush(); } catch { } };
+                mic.Start();
+                MicLog("mic open (device " + Device + ")");
+            }
+            else if (!on && mic != null) { MicLog("mic closed after " + mic.Bytes / 32000.0 + " s of audio"); mic.Stop(); mic = null; }
+        }
+
+        public void Stop()
+        {
+            var p = proc; proc = null;
+            if (mic != null) { mic.Stop(); mic = null; }
+            try { if (input != null) input.Close(); } catch { }
+            try { if (p != null && !p.WaitForExit(2000)) p.Kill(); } catch { }
+        }
+    }
+
+    // ------------------------------------------------------------------ take bookkeeping
+    public class Take
+    {
+        public int Number;
+        public string File;
+        public DateTime RecStart;          // when recording actually began
+        public double TextStartsAt = -1;   // seconds into the video when the text started
+        public List<double> Marks = new List<double>();
+        public bool Bad;
+        public bool Recording;
+    }
+
+    enum State { Idle, Arming, Countdown, Running, Paused, Ending }
+
+    // ------------------------------------------------------------------ the strip
+    public class PrompterWindow : Window
+    {
+        [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
+        [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int idx);
+        [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int idx, int val);
+        const uint MOD_ALT = 1, MOD_CTRL = 2, MOD_NOREPEAT = 0x4000;
+        const int HK_START = 1, HK_RESTART = 2, HK_STOP = 3, HK_FASTER = 4, HK_SLOWER = 5, HK_MARK = 6, HK_CLICK = 7, HK_CA_REC = 8, HK_CA_STOP = 9, HK_CA_NEW = 10, HK_CA_MARK = 11;
+
+        readonly string appDir;
+        readonly Settings cfg;
+        readonly Recorder rec;
+
+        // script
+        List<Word> words = new List<Word>();
+        List<Run> runs = new List<Run>();
+        string scriptPath = "";
+        double[] top; int[] lineFirst, lineNext; double lineH = 50;
+        bool layoutDirty = true;
+
+        // reading state
+        double pos;                 // word position; voice/manual: integer = next word to read
+        double shownY = double.NaN; // smoothed scroll
+        int shownCur = -2;
+        State state = State.Idle;
+        Take take;
+        Stopwatch clock = Stopwatch.StartNew();
+        double countdownEnd, textStart, pausedAt, pausedTotal, endingUntil, lastTick, lastStatus;
+        int takeCount;
+
+        // voice
+        SpeechRecognitionEngine sr;
+        double micLevel;
+
+        // ui
+        Border root; Canvas textCanvas; TextBlock text; Grid textArea;
+        TextBlock countdown, help, toast, statusLeft, statusMid, statusMode;
+        Ellipse recDot, micDot; Polygon markL, markR, calibArrow;
+        Border calibBox; TextBlock calibText;
+        ScaleTransform mirror = new ScaleTransform(1, 1);
+        double toastUntil;
+        bool clickThrough;
+        Window preview; Image previewImg; DispatcherTimer previewTimer;
+        FontFamily font;
+
+        static readonly SolidColorBrush Future = Freeze(Color.FromRgb(0xF4, 0xF2, 0xE9));
+        static readonly SolidColorBrush Spoken = Freeze(Color.FromArgb(0x70, 0xB8, 0xBC, 0xBA));
+        static readonly SolidColorBrush Current = Freeze(Color.FromRgb(0xF4, 0xD6, 0x6F));
+        static readonly SolidColorBrush Coral = Freeze(Color.FromRgb(0xFC, 0x7B, 0x48));
+        static readonly SolidColorBrush Dim = Freeze(Color.FromRgb(0x9A, 0xA4, 0xA2));
+        static SolidColorBrush Freeze(Color c) { var b = new SolidColorBrush(c); b.Freeze(); return b; }
+
+        public PrompterWindow(string appDir, string scriptArg)
+        {
+            this.appDir = appDir;
+            cfg = Settings.Load(appDir);
+            if (cfg.Tail < 3) cfg.Tail = 3;
+            rec = new Recorder(Dispatcher, System.IO.Path.Combine(appDir, "recorder.ps1"));
+
+            Title = "Teleprompter";
+            WindowStyle = WindowStyle.None; AllowsTransparency = true; Background = Brushes.Transparent;
+            Topmost = true; ShowInTaskbar = true; ResizeMode = ResizeMode.NoResize;
+            AllowDrop = true; Focusable = true;
+            MinWidth = 300; MinHeight = 140;
+
+            string fontDir = System.IO.Path.GetFullPath(System.IO.Path.Combine(appDir, "..", "fonts"));
+            font = File.Exists(System.IO.Path.Combine(fontDir, "Geist-Bold.ttf"))
+                ? new FontFamily(new Uri(fontDir.Replace('\\', '/') + "/"), "./#Geist, Segoe UI")
+                : new FontFamily("Segoe UI");
+
+            BuildUi();
+            PlaceWindow();
+
+            Loaded += (s, e) =>
+            {
+                string start = !string.IsNullOrEmpty(scriptArg) ? scriptArg : cfg.LastScript;
+                if (!string.IsNullOrEmpty(start) && File.Exists(start)) LoadScriptFile(start, start == cfg.LastScript ? cfg.LastPos : 0);
+                else LoadText(WelcomeText, "");
+                if (!cfg.FirstRunDone) { ToggleCalibrate(); cfg.FirstRunDone = true; }
+                ApplyBlackout();
+                if (cfg.Mode == "voice") StartVoice();
+                Activate();
+            };
+            SourceInitialized += (s, e) => HookWindow();
+            SizeChanged += (s, e) => { layoutDirty = true; };
+            Closing += (s, e) => Shutdown();
+            PreviewKeyDown += OnKey;
+            MouseWheel += (s, e) => { StepLines(e.Delta > 0 ? -1 : 1); e.Handled = true; };
+            Drop += (s, e) =>
+            {
+                var files = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (files != null && files.Length > 0) LoadScriptFile(files[0], 0);
+            };
+            CompositionTarget.Rendering += Tick;
+        }
+
+        const string WelcomeText =
+            "Welcome. Drop a script .txt on this strip, press O to open one, or Ctrl+V to paste.\n" +
+            "Press Space to record a take: the camera starts, a countdown runs, then the words follow your voice.\n" +
+            "Home starts over from the top as a new take. Esc stops. F1 shows every key.";
+
+        // ---------------------------------------------------------- ui
+        void BuildUi()
+        {
+            root = new Border { CornerRadius = new CornerRadius(0, 0, 16, 16), BorderThickness = new Thickness(1, 0, 1, 1),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x40, 0xFC, 0x7B, 0x48)) };
+            ApplyBackground();
+            var grid = new Grid();
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(28) });
+            root.Child = grid;
+
+            textArea = new Grid { ClipToBounds = true };
+            textCanvas = new Canvas { RenderTransform = mirror, RenderTransformOrigin = new Point(0.5, 0.5) };
+            text = new TextBlock { TextWrapping = TextWrapping.Wrap, FontFamily = font, FontWeight = FontWeights.Bold,
+                Foreground = Future, LineStackingStrategy = LineStackingStrategy.BlockLineHeight };
+            TextOptions.SetTextFormattingMode(text, TextFormattingMode.Ideal);
+            textCanvas.Children.Add(text);
+            textArea.Children.Add(textCanvas);
+            // fade the lines already read (above the reading line) and the far bottom
+            textArea.OpacityMask = null;
+
+            markL = new Polygon { Fill = Coral, Points = new PointCollection { new Point(0, 0), new Point(10, 7), new Point(0, 14) },
+                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(4, 0, 0, 0) };
+            markR = new Polygon { Fill = Coral, Points = new PointCollection { new Point(10, 0), new Point(0, 7), new Point(10, 14) },
+                HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 0, 4, 0) };
+            textArea.Children.Add(markL); textArea.Children.Add(markR);
+
+            // focus mode: the current phrase, big and centred right under the lens, the next one dim below it
+            focusCur = new TextBlock { FontFamily = font, FontWeight = FontWeights.Bold, Foreground = Future, TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.NoWrap, HorizontalAlignment = HorizontalAlignment.Center };
+            focusNext = new TextBlock { FontFamily = font, FontWeight = FontWeights.Bold, Foreground = Spoken, TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.NoWrap, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 6, 0, 0) };
+            focusBox = new StackPanel { VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(10, 6, 10, 0) };
+            focusBox.Children.Add(focusCur); focusBox.Children.Add(focusNext);
+            textArea.Children.Add(focusBox);
+
+            countdown = new TextBlock { FontFamily = font, FontWeight = FontWeights.Bold, FontSize = 120, Foreground = Coral,
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
+            var cdBack = new Border { Background = new SolidColorBrush(Color.FromArgb(0xD8, 0x10, 0x14, 0x16)), Child = countdown,
+                Visibility = Visibility.Collapsed, Tag = "cd" };
+            countdown.Tag = cdBack;
+            textArea.Children.Add(cdBack);
+
+            help = new TextBlock { FontFamily = new FontFamily("Segoe UI"), FontSize = 14, Foreground = Future, Margin = new Thickness(18, 10, 18, 6),
+                TextWrapping = TextWrapping.Wrap, Text = HelpText };
+            var helpBack = new Border { Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x10, 0x14, 0x16)), Child = new ScrollViewer {
+                Content = help, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, Visibility = Visibility.Collapsed };
+            help.Tag = helpBack;
+            textArea.Children.Add(helpBack);
+
+            calibArrow = new Polygon { Fill = Coral, Points = new PointCollection { new Point(0, 26), new Point(22, 0), new Point(44, 26) },
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 4, 0, 0) };
+            calibText = new TextBlock { FontFamily = new FontFamily("Segoe UI"), FontSize = 17, Foreground = Future, TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center, Margin = new Thickness(20, 40, 20, 8),
+                Text = "Place the strip under your camera\n\nDrag the strip so this arrow points straight at the lens. Drag an edge to resize; " +
+                       "keep it narrow (5 to 7 words a line) so your eyes do not travel. Mouse wheel: bigger/smaller text with Ctrl.\n\nPress Enter or C when done." };
+            var cg = new Grid(); cg.Children.Add(calibArrow); cg.Children.Add(calibText);
+            calibBox = new Border { Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x07, 0x2E, 0x2D)), Child = cg, Visibility = Visibility.Collapsed };
+            textArea.Children.Add(calibBox);
+
+            Grid.SetRow(textArea, 0); grid.Children.Add(textArea);
+
+            // status bar
+            var bar = new DockPanel { Margin = new Thickness(12, 0, 8, 4), LastChildFill = true };
+            var ui = new FontFamily("Segoe UI");
+            recDot = new Ellipse { Width = 11, Height = 11, Fill = Dim, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
+            statusLeft = new TextBlock { FontFamily = ui, FontSize = 13, Foreground = Dim, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
+            micDot = new Ellipse { Width = 9, Height = 9, Fill = Brushes.LimeGreen, Opacity = 0.2, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center };
+            statusMode = new TextBlock { FontFamily = ui, FontSize = 13, Foreground = Dim, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
+            statusMid = new TextBlock { FontFamily = ui, FontSize = 13, Foreground = Dim, VerticalAlignment = VerticalAlignment.Center };
+            var menuBtn = new Button { Content = "☰", FontSize = 14, Width = 30, Background = Brushes.Transparent, Foreground = Dim,
+                BorderThickness = new Thickness(0), Cursor = Cursors.Hand, ToolTip = "Menu (or right-click anywhere)", Focusable = false };
+            menuBtn.Click += (s, e) => { ContextMenu.PlacementTarget = menuBtn; ContextMenu.IsOpen = true; };
+            toast = new TextBlock { FontFamily = ui, FontSize = 13, Foreground = Current, VerticalAlignment = VerticalAlignment.Center,
+                TextAlignment = TextAlignment.Right, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(10, 0, 6, 0) };
+            mainBtn = Pill("●  Record", Coral, () => { if (state == State.Idle) StartPause(); else StopTake(); });
+            againBtn = Pill("↺  Start over", Dim, Restart);
+            DockPanel.SetDock(recDot, Dock.Left); DockPanel.SetDock(statusLeft, Dock.Left); DockPanel.SetDock(micDot, Dock.Left);
+            DockPanel.SetDock(statusMode, Dock.Left); DockPanel.SetDock(statusMid, Dock.Left); DockPanel.SetDock(menuBtn, Dock.Right);
+            DockPanel.SetDock(mainBtn, Dock.Right); DockPanel.SetDock(againBtn, Dock.Right);
+            bar.Children.Add(recDot); bar.Children.Add(statusLeft); bar.Children.Add(micDot); bar.Children.Add(statusMode);
+            bar.Children.Add(statusMid); bar.Children.Add(menuBtn); bar.Children.Add(mainBtn); bar.Children.Add(againBtn); bar.Children.Add(toast);
+            Grid.SetRow(bar, 1); grid.Children.Add(bar);
+
+            Content = root;
+            ContextMenu = BuildMenu();
+            ApplyFont();
+            ApplyFocusMode();
+            mirror.ScaleX = cfg.Mirror ? -1 : 1;
+
+            // Drag to move at any time, also mid-take. Done in screen pixels (DragMove misbehaves across mixed-DPI screens).
+            MouseLeftButtonDown += (s, e) =>
+            {
+                if (clickThrough || hwnd == IntPtr.Zero) return;
+                POINT p; GetCursorPos(out p);
+                var r = PxRect();
+                dragFrom = p; dragWin = new System.Drawing.Point(r.L, r.T); dragging = true;
+                CaptureMouse(); e.Handled = true;
+            };
+            MouseMove += (s, e) =>
+            {
+                if (!dragging) return;
+                if ((GetAsyncKeyState(0x01) & 0x8000) == 0) { dragging = false; ReleaseMouseCapture(); SaveSoon(); return; }  // button already up
+                POINT p; GetCursorPos(out p);
+                SetWindowPos(hwnd, IntPtr.Zero, dragWin.X + p.X - dragFrom.X, dragWin.Y + p.Y - dragFrom.Y, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+            };
+            MouseLeftButtonUp += (s, e) => { if (dragging) { dragging = false; ReleaseMouseCapture(); SaveSoon(); FollowBlackout(); } };
+            LostMouseCapture += (s, e) => { dragging = false; };
+        }
+
+        [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+        bool dragging; POINT dragFrom; System.Drawing.Point dragWin;
+        Border mainBtn, againBtn;
+
+        Border Pill(string label, Brush color, Action click)
+        {
+            var t = new TextBlock { Text = label, FontFamily = new FontFamily("Segoe UI Semibold"), FontSize = 13, Foreground = color,
+                VerticalAlignment = VerticalAlignment.Center };
+            var b = new Border { Child = t, CornerRadius = new CornerRadius(11), Padding = new Thickness(12, 2, 12, 3), Margin = new Thickness(6, 1, 0, 1),
+                BorderThickness = new Thickness(1), BorderBrush = color, Background = Brushes.Transparent, Cursor = Cursors.Hand };
+            b.MouseEnter += (s, e) => b.Background = new SolidColorBrush(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF));
+            b.MouseLeave += (s, e) => b.Background = Brushes.Transparent;
+            b.MouseLeftButtonDown += (s, e) => { e.Handled = true; click(); };
+            return b;
+        }
+
+        void SetPill(Border b, string label, Brush color)
+        {
+            var t = (TextBlock)b.Child;
+            if (t.Text != label) t.Text = label;
+            t.Foreground = color; b.BorderBrush = color;
+        }
+
+        const string HelpText =
+            "KEYS  (Ctrl+Alt keys, F7-F10 and Ctrl+Up/Down work even when another app has focus)\n\n" +
+            "Space, Ctrl+Alt+R\tRecord a take (camera, countdown, text). During a take: pause / resume.\n" +
+            "Esc, Ctrl+Alt+S\tSTOP the take (keeps rolling 2 s, then saves). Or click Stop on the strip.\n" +
+            "Home, Ctrl+Alt+N\tStart over from the top as a NEW take (saves the current one).\n" +
+            "F8 / F10 / F9\tRecord / stop / start over (on this laptop you may need to hold Fn).\n" +
+            "Drag the strip\tMove it any time, also during a take.\n" +
+            "B\t\tMark this take as bad (file gets _BAD).\n" +
+            "M, Ctrl+Alt+M\tDrop a marker (time is written to the take log).\n" +
+            "V\t\tFollow: voice > steady speed > manual.\n" +
+            "Up / Down\tSpeed mode: 5 words a minute slower/faster. Other modes: line back/forward.\n" +
+            "PgUp / PgDn\tSentence back / forward (presenter clickers send these). Left/Right too.\n" +
+            "Mouse wheel\tScroll. Ctrl+wheel or Ctrl +/-: text size.\n" +
+            "R\t\tRecording on/off.        P\tCamera framing preview.\n" +
+            "O\t\tOpen script.   Ctrl+V  Paste script.   E  Edit script.\n" +
+            "F\t\tFocus mode on/off: one short phrase at a time right under the lens (eyes stay still).\n" +
+            "C\t\tPlace the strip under the camera.     X  Mirror text.\n" +
+            "F11\t\tClick-through on/off (mouse passes through the strip).\n" +
+            "K\t\tLight check: camera snapshot, face brightness, even light, hot spots and reflections.\n" +
+            "L\t\tKeep the screen black all the time (it already goes black during every take).\n" +
+            "T\t\tTakes folder.     Ctrl+Q  Quit.     F1 or ?  This help.\n\n" +
+            "Voice follow listens on the Windows default microphone. It only ever moves forward, ignores ad-libs and waits when you pause.\n" +
+            "Takes are saved next to the script in a 'takes' folder, with takes_log.csv (start of text, markers, bad flag).";
+
+        ContextMenu BuildMenu()
+        {
+            var m = new ContextMenu();
+            Func<string, string, Action, MenuItem> item = (h, g, a) => { var mi = new MenuItem { Header = h, InputGestureText = g }; mi.Click += (s, e) => a(); return mi; };
+            m.Items.Add(item("Start / pause take", "Space", StartPause));
+            m.Items.Add(item("Start over (new take)", "Home", Restart));
+            m.Items.Add(item("Stop take", "Esc", StopTake));
+            m.Items.Add(new Separator());
+            m.Items.Add(item("Open script...", "O", OpenScript));
+            m.Items.Add(item("Paste script", "Ctrl+V", PasteScript));
+            m.Items.Add(item("Edit script...", "E", EditScript));
+            m.Items.Add(new Separator());
+            var follow = new MenuItem { Header = "Follow" };
+            foreach (var mode in new[] { "voice", "speed", "manual" })
+            {
+                string md = mode;
+                var mi = new MenuItem { Header = md == "voice" ? "My voice" : md == "speed" ? "Steady speed" : "Manual (keys / clicker)", IsCheckable = true };
+                mi.Click += (s, e) => SetMode(md);
+                follow.Items.Add(mi);
+            }
+            follow.SubmenuOpened += (s, e) => { foreach (MenuItem mi in follow.Items) mi.IsChecked = ((string)mi.Header).StartsWith(cfg.Mode == "voice" ? "My" : cfg.Mode == "speed" ? "Steady" : "Manual"); };
+            m.Items.Add(follow);
+            var recItem = new MenuItem { Header = "Record takes", IsCheckable = true, InputGestureText = "R" };
+            recItem.Click += (s, e) => ToggleRecord();
+            m.Items.Add(recItem);
+            var camMenu = new MenuItem { Header = "Camera" };
+            camMenu.SubmenuOpened += (s, e) => { if (e.OriginalSource == camMenu) FillCameraMenu(camMenu); };
+            camMenu.Items.Add(new MenuItem { Header = "..." });
+            m.Items.Add(camMenu);
+            var micMenu = new MenuItem { Header = "Recording mic" };
+            micMenu.SubmenuOpened += (s, e) => { if (e.OriginalSource == micMenu) FillMicMenu(micMenu); };
+            micMenu.Items.Add(new MenuItem { Header = "..." });
+            m.Items.Add(micMenu);
+            var followMic = new MenuItem { Header = "Voice follow mic" };
+            followMic.SubmenuOpened += (s, e) => { if (e.OriginalSource == followMic) FillFollowMicMenu(followMic); };
+            followMic.Items.Add(new MenuItem { Header = "..." });
+            m.Items.Add(followMic);
+            m.Items.Add(item("Framing preview", "P", TogglePreview));
+            var lead = new MenuItem { Header = "Countdown" };
+            foreach (int sec in new[] { 0, 2, 3, 5, 8 })
+            {
+                int sc = sec; var mi = new MenuItem { Header = sc + " s", IsCheckable = true };
+                mi.Click += (s, e) => { cfg.LeadIn = sc; Toast("Countdown " + sc + " s"); SaveSoon(); };
+                lead.Items.Add(mi);
+            }
+            lead.SubmenuOpened += (s, e) => { foreach (MenuItem mi in lead.Items) mi.IsChecked = (string)mi.Header == cfg.LeadIn + " s"; };
+            m.Items.Add(lead);
+            var target = new MenuItem { Header = "Length warning" };
+            foreach (int sec in new[] { 0, 60, 90, 175, 600, 900 })
+            {
+                int sc = sec; var mi = new MenuItem { Header = sc == 0 ? "Off" : FormatTime(sc), IsCheckable = true };
+                mi.Click += (s, e) => { cfg.TargetSeconds = sc; SaveSoon(); };
+                target.Items.Add(mi);
+            }
+            target.SubmenuOpened += (s, e) => { foreach (MenuItem mi in target.Items) mi.IsChecked = (string)mi.Header == (cfg.TargetSeconds == 0 ? "Off" : FormatTime(cfg.TargetSeconds)); };
+            m.Items.Add(target);
+            m.Items.Add(new Separator());
+            m.Items.Add(item("Bigger text", "Ctrl +", () => SetFont(cfg.FontSize + 4)));
+            m.Items.Add(item("Smaller text", "Ctrl -", () => SetFont(cfg.FontSize - 4)));
+            var op = new MenuItem { Header = "Background" };
+            foreach (int pct in new[] { 60, 75, 88, 100 })
+            {
+                int p = pct; var mi = new MenuItem { Header = p + "%" };
+                mi.Click += (s, e) => { cfg.BackOpacity = p / 100.0; ApplyBackground(); SaveSoon(); };
+                op.Items.Add(mi);
+            }
+            m.Items.Add(op);
+            m.Items.Add(item("Focus mode (one phrase under the lens)", "F", ToggleFocus));
+            m.Items.Add(item("Centre lines on/off", "", () => { cfg.Center = !cfg.Center; ApplyFont(); SaveSoon(); }));
+            m.Items.Add(item("Mirror text", "X", ToggleMirror));
+            var blk = new MenuItem { Header = "Black out now (always)", IsCheckable = true, InputGestureText = "L" };
+            blk.Click += (s, e) => ToggleBlackout();
+            var blkAll = new MenuItem { Header = "Black out all screens", IsCheckable = true };
+            blkAll.Click += (s, e) => { cfg.BlackoutAll = !cfg.BlackoutAll; ApplyBlackout(); SaveSoon(); };
+            var blkTakes = new MenuItem { Header = "Black out during takes", IsCheckable = true };
+            blkTakes.Click += (s, e) => { cfg.BlackoutTakes = !cfg.BlackoutTakes; ApplyBlackout(); SaveSoon(); };
+            m.Items.Add(blkTakes);
+            m.Opened += (s, e) => { blk.IsChecked = cfg.Blackout; blkAll.IsChecked = cfg.BlackoutAll; blkTakes.IsChecked = cfg.BlackoutTakes; };
+            m.Items.Add(blk); m.Items.Add(blkAll);
+            m.Items.Add(item("Light check / Auto light", "K", LightCheck));
+            var sl = new MenuItem { Header = "Screen light during takes", IsCheckable = true };
+            sl.Click += (s, e) => ToggleScreenLight();
+            m.Opened += (s, e) => { sl.IsChecked = cfg.ScreenLight; };
+            m.Items.Add(sl);
+            m.Items.Add(item("Camera back to automatic", "", ResetCamera));
+            m.Items.Add(item("Place under camera", "C", ToggleCalibrate));
+            m.Items.Add(item("Click-through", "F11", ToggleClickThrough));
+            m.Items.Add(new Separator());
+            m.Items.Add(item("Open takes folder", "T", OpenTakesFolder));
+            m.Items.Add(item("Keys", "F1", ToggleHelp));
+            m.Items.Add(item("Quit", "Ctrl+Q", Close));
+            m.Opened += (s, e) => { recItem.IsChecked = cfg.Record; };
+            return m;
+        }
+
+        string CamKey() { return cfg.Camera + "|" + cfg.Quality + "|" + cfg.Mic; }
+
+        // Open the camera if needed and apply the locked exposure / white balance from Auto light.
+        void EnsureCamera(Action ok, Action<string> fail)
+        {
+            string key = CamKey();
+            Action apply = () => rec.Send("camset exp=" + cfg.CamExposure + " wb=" + cfg.CamWhiteBalance, r => ok());
+            if (rec.InitCamera == key) { apply(); return; }
+            rec.Send("init " + key, reply =>
+            {
+                if (reply.StartsWith("ok init")) { rec.InitCamera = key; apply(); }
+                else fail(reply.Substring(Math.Min(4, reply.Length)));
+            });
+        }
+
+        void FillMicMenu(MenuItem micMenu)
+        {
+            micMenu.Items.Clear();
+            micMenu.Items.Add(new MenuItem { Header = "(looking...)", IsEnabled = false });
+            rec.Send("mics", reply =>
+            {
+                micMenu.Items.Clear();
+                var names = new List<string> { "" };
+                if (reply.StartsWith("mics ")) names.AddRange(reply.Substring(5).Split('|').Where(x => x.Length > 0));
+                foreach (string name in names)
+                {
+                    string n = name;
+                    var mi = new MenuItem { Header = n.Length == 0 ? "Windows default" : n,
+                        IsCheckable = true, IsChecked = n == cfg.Mic };
+                    mi.Click += (s, e) => { cfg.Mic = n; rec.InitCamera = null; rec.Send("release", null); Toast("Recording mic: " + (n.Length == 0 ? "Windows default" : n)); SaveSoon();
+                        if (cfg.FollowMic.Length == 0 && wf != null) { StopVoice(); StartVoice(); } };
+                    micMenu.Items.Add(mi);
+                }
+            });
+        }
+
+        void FillCameraMenu(MenuItem camMenu)
+        {
+            camMenu.Items.Clear();
+            camMenu.Items.Add(new MenuItem { Header = "(looking...)", IsEnabled = false });
+            rec.Send("list", reply =>
+            {
+                camMenu.Items.Clear();
+                if (!reply.StartsWith("cams ")) { camMenu.Items.Add(new MenuItem { Header = reply, IsEnabled = false }); return; }
+                foreach (string name in reply.Substring(5).Split('|'))
+                {
+                    if (name.Length == 0) continue;
+                    string n = name;
+                    var mi = new MenuItem { Header = n, IsCheckable = true, IsChecked = n == cfg.Camera };
+                    mi.Click += (s, e) => { cfg.Camera = n; rec.InitCamera = null; rec.Send("release", null); Toast("Camera: " + n); SaveSoon(); };
+                    camMenu.Items.Add(mi);
+                }
+                camMenu.Items.Add(new Separator());
+                foreach (string q in new[] { "1080", "720" })
+                {
+                    string qq = q;
+                    var mi = new MenuItem { Header = q + "p", IsCheckable = true, IsChecked = cfg.Quality == q };
+                    mi.Click += (s, e) => { cfg.Quality = qq; rec.InitCamera = null; rec.Send("release", null); SaveSoon(); };
+                    camMenu.Items.Add(mi);
+                }
+            });
+        }
+
+        void ApplyBackground()
+        {
+            byte a = (byte)Math.Round(255 * Math.Max(0.3, Math.Min(1, cfg.BackOpacity)));
+            root.Background = new SolidColorBrush(Color.FromArgb(a, 0x10, 0x14, 0x16));
+        }
+
+        void ApplyFont()
+        {
+            text.FontSize = cfg.FontSize;
+            text.LineHeight = Math.Round(cfg.FontSize * 1.22);
+            text.TextAlignment = cfg.Center ? TextAlignment.Center : TextAlignment.Left;
+            if (focusCur != null) { focusCur.FontSize = cfg.FontSize * 1.1; focusNext.FontSize = cfg.FontSize * 0.7; focusShown = -2; }
+            markL.Width = 10;
+            layoutDirty = true;
+        }
+
+        void SetFont(double size)
+        {
+            cfg.FontSize = Math.Max(20, Math.Min(140, size));
+            ApplyFont(); Toast("Text " + (int)cfg.FontSize + " px"); SaveSoon();
+        }
+
+        // ---------------------------------------------------------- window placement
+        // Placement is done in real screen pixels through Win32 (the process is per-monitor DPI aware), because
+        // WPF units shift when the laptop screen is at 150% and the external monitor at 100%.
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint flags);
+        const uint SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_NOSIZE = 0x1;
+        System.Drawing.Rectangle startRect;
+
+        void PlaceWindow()
+        {
+            var screens = System.Windows.Forms.Screen.AllScreens;
+            bool onScreen = false;
+            if (!double.IsNaN(cfg.Left))
+                foreach (var s in screens)
+                    if (s.Bounds.Contains((int)cfg.Left + 20, (int)cfg.Top + 5)) onScreen = true;
+            if (onScreen) { startRect = new System.Drawing.Rectangle((int)cfg.Left, (int)cfg.Top, (int)cfg.Width, (int)cfg.Height); return; }
+            // default: top of the biggest screen, centred 42% across (where the webcam sits)
+            var big = screens.OrderByDescending(s => (long)s.Bounds.Width * s.Bounds.Height).First();
+            int w = (int)(big.Bounds.Width * 0.30), h = (int)(big.Bounds.Height * 0.2);   // about 5 to 7 words a line
+            startRect = new System.Drawing.Rectangle((int)(big.Bounds.X + big.Bounds.Width * 0.42 - w / 2.0), big.Bounds.Y, w, h);
+        }
+
+        RECT PxRect() { RECT r; GetWindowRect(hwnd, out r); return r; }
+        System.Windows.Forms.Screen MyScreen() { return System.Windows.Forms.Screen.FromHandle(hwnd); }
+
+        DispatcherTimer saveTimer;
+        void SaveSoon()
+        {
+            if (saveTimer == null)
+            {
+                saveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+                saveTimer.Tick += (s, e) => { saveTimer.Stop(); SaveSettings(); };
+            }
+            saveTimer.Stop(); saveTimer.Start();
+        }
+
+        void SaveSettings()
+        {
+            if (WindowState == WindowState.Normal && hwnd != IntPtr.Zero)
+            { var r = PxRect(); cfg.Left = r.L; cfg.Top = r.T; cfg.Width = r.R - r.L; cfg.Height = r.B - r.T; }
+            cfg.LastScript = scriptPath; cfg.LastPos = pos;
+            cfg.Save(appDir);
+        }
+
+        // ---------------------------------------------------------- native hooks
+        IntPtr hwnd;
+        void HookWindow()
+        {
+            hwnd = new WindowInteropHelper(this).Handle;
+            HwndSource.FromHwnd(hwnd).AddHook(WndProc);
+            SetWindowPos(hwnd, IntPtr.Zero, startRect.X, startRect.Y, startRect.Width, startRect.Height, SWP_NOZORDER | SWP_NOACTIVATE);
+            uint nr = MOD_NOREPEAT;
+            var failed = new List<string>();
+            if (!RegisterHotKey(hwnd, HK_START, nr, 0x77)) failed.Add("F8");
+            if (!RegisterHotKey(hwnd, HK_RESTART, nr, 0x78)) failed.Add("F9");
+            if (!RegisterHotKey(hwnd, HK_STOP, nr, 0x79)) failed.Add("F10");
+            if (!RegisterHotKey(hwnd, HK_MARK, nr, 0x76)) failed.Add("F7");
+            if (!RegisterHotKey(hwnd, HK_FASTER, MOD_CTRL | nr, 0x26)) failed.Add("Ctrl+Up");
+            if (!RegisterHotKey(hwnd, HK_SLOWER, MOD_CTRL | nr, 0x28)) failed.Add("Ctrl+Down");
+            if (!RegisterHotKey(hwnd, HK_CLICK, nr, 0x7A)) failed.Add("F11");
+            // Ctrl+Alt letters: work on laptops whose F keys are volume/brightness unless Fn is held
+            if (!RegisterHotKey(hwnd, HK_CA_REC, MOD_CTRL | MOD_ALT | nr, 0x52)) failed.Add("Ctrl+Alt+R");
+            if (!RegisterHotKey(hwnd, HK_CA_STOP, MOD_CTRL | MOD_ALT | nr, 0x53)) failed.Add("Ctrl+Alt+S");
+            if (!RegisterHotKey(hwnd, HK_CA_NEW, MOD_CTRL | MOD_ALT | nr, 0x4E)) failed.Add("Ctrl+Alt+N");
+            if (!RegisterHotKey(hwnd, HK_CA_MARK, MOD_CTRL | MOD_ALT | nr, 0x4D)) failed.Add("Ctrl+Alt+M");
+            if (failed.Count > 0) Toast("Another app owns " + string.Join(", ", failed) + "; use them with the strip focused");
+        }
+
+        IntPtr WndProc(IntPtr h, int msg, IntPtr wp, IntPtr lp, ref bool handled)
+        {
+            if (msg == 0x0312)   // WM_HOTKEY
+            {
+                switch (wp.ToInt32())
+                {
+                    case HK_START: StartPause(); break;
+                    case HK_RESTART: Restart(); break;
+                    case HK_STOP: StopTake(); break;
+                    case HK_MARK: Mark(); break;
+                    case HK_FASTER: Speed(+5); break;
+                    case HK_SLOWER: Speed(-5); break;
+                    case HK_CLICK: ToggleClickThrough(); break;
+                    case HK_CA_REC: StartPause(); break;
+                    case HK_CA_STOP: StopTake(); break;
+                    case HK_CA_NEW: Restart(); break;
+                    case HK_CA_MARK: Mark(); break;
+                }
+                handled = true;
+            }
+            else if (msg == 0x0084 && !clickThrough)   // WM_NCHITTEST: resize from the edges
+            {
+                long v = lp.ToInt64();
+                var p = PointFromScreen(new Point(unchecked((short)(v & 0xFFFF)), unchecked((short)((v >> 16) & 0xFFFF))));
+                const double e = 8;
+                bool l = p.X < e, r = p.X > ActualWidth - e, b = p.Y > ActualHeight - e, t = p.Y < 4;
+                int hit = 0;
+                if (b && l) hit = 16; else if (b && r) hit = 17; else if (l) hit = 10; else if (r) hit = 11; else if (b) hit = 15; else if (t) hit = 12;
+                if (hit != 0) { handled = true; return new IntPtr(hit); }
+            }
+            else if (msg == 0x0232) { SaveSoon(); FollowBlackout(); }   // WM_EXITSIZEMOVE (follow the strip to another screen)
+            else if (msg == 0x8001)                    // WM_APP+1: remote key
+            {
+                HandleKey(KeyInterop.KeyFromVirtualKey(wp.ToInt32()), lp != IntPtr.Zero);
+                handled = true;
+            }
+            return IntPtr.Zero;
+        }
+
+        void ToggleClickThrough()
+        {
+            clickThrough = !clickThrough;
+            int ex = GetWindowLong(hwnd, -20);
+            ex = clickThrough ? (ex | 0x20 | 0x80000) : (ex & ~0x20);
+            SetWindowLong(hwnd, -20, ex);
+            Toast(clickThrough ? "Click-through ON (F11 to turn off)" : "Click-through off");
+        }
+
+        // ---------------------------------------------------------- script loading
+        void LoadScriptFile(string path, double atPos)
+        {
+            try
+            {
+                string t = File.ReadAllText(path);
+                LoadText(t, path);
+                pos = Math.Max(0, Math.Min(atPos, words.Count));
+                shownY = double.NaN;
+                Toast("Loaded " + System.IO.Path.GetFileName(path) + ": " + words.Count + " words, about " +
+                      FormatTime(words.Count * 60.0 / Math.Max(60, cfg.Wpm)) + " at " + cfg.Wpm + " wpm");
+                SaveSoon();
+            }
+            catch (Exception ex) { Toast("Could not open: " + ex.Message); }
+        }
+
+        void LoadText(string t, string path)
+        {
+            if (state != State.Idle) StopTake();
+            words = ScriptParser.Parse(t);
+            scriptPath = path;
+            pos = 0; shownY = double.NaN; shownCur = -2;
+            takeCount = 0;
+            BuildPhrases();
+            BuildInlines();
+        }
+
+        // Scrolling text: words wrap to the strip width. Focus mode: one short phrase per line in a narrow column,
+        // every line starting at the same spot under the lens, gliding up a line at a time.
+        void BuildInlines()
+        {
+            runs.Clear();
+            text.Inlines.Clear();
+            var phraseEnd = new HashSet<int>(phrases.Select(ph => ph[1]));
+            for (int i = 0; i < words.Count; i++)
+            {
+                if (words[i].PauseBefore)
+                    text.Inlines.Add(new Run("‖ ") { Foreground = Coral });
+                if (words[i].Cue != null)
+                    text.Inlines.Add(new Run("(" + words[i].Cue + ") ") { Foreground = Coral, FontStyle = FontStyles.Italic,
+                        FontWeight = FontWeights.SemiBold, FontSize = cfg.FontSize * 0.55, BaselineAlignment = BaselineAlignment.Center });
+                var r = new Run(words[i].Text + " ");
+                runs.Add(r); text.Inlines.Add(r);
+                if (i == words.Count - 1) continue;
+                if (words[i].ParaEnd)
+                {
+                    text.Inlines.Add(new LineBreak());
+                    text.Inlines.Add(new Run(" ") { FontSize = cfg.FontSize * 0.3 });
+                    text.Inlines.Add(new LineBreak());
+                }
+                else if (cfg.Focus && phraseEnd.Contains(i)) text.Inlines.Add(new LineBreak());
+            }
+            text.TextWrapping = cfg.Focus ? TextWrapping.NoWrap : TextWrapping.Wrap;
+            shownY = double.NaN; shownCur = -2;
+            layoutDirty = true;
+        }
+
+        void OpenScript()
+        {
+            var dlg = new Microsoft.Win32.OpenFileDialog { Filter = "Scripts (*.txt;*.md)|*.txt;*.md|All files|*.*", Title = "Open script" };
+            if (!string.IsNullOrEmpty(scriptPath)) dlg.InitialDirectory = System.IO.Path.GetDirectoryName(scriptPath);
+            if (dlg.ShowDialog(this) == true) LoadScriptFile(dlg.FileName, 0);
+        }
+
+        void PasteScript()
+        {
+            string t = Clipboard.ContainsText() ? Clipboard.GetText() : "";
+            if (t.Trim().Length == 0) { Toast("Clipboard has no text"); return; }
+            string dir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Teleprompter");
+            Directory.CreateDirectory(dir);
+            string p = System.IO.Path.Combine(dir, "pasted_" + DateTime.Now.ToString("yyyy-MM-dd_HHmm") + ".txt");
+            File.WriteAllText(p, t, new UTF8Encoding(false));
+            LoadScriptFile(p, 0);
+        }
+
+        void EditScript()
+        {
+            if (state != State.Idle) { Toast("Stop the take first"); return; }
+            string original = !string.IsNullOrEmpty(scriptPath) && File.Exists(scriptPath) ? File.ReadAllText(scriptPath) : "";
+            var w = new Window { Title = "Edit script" + (scriptPath.Length > 0 ? ": " + scriptPath : ""), Width = 820, Height = 640,
+                Owner = this, WindowStartupLocation = WindowStartupLocation.CenterOwner, Topmost = true };
+            var dp = new DockPanel { Margin = new Thickness(10) };
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 8, 0, 0) };
+            var save = new Button { Content = "Save and use", Padding = new Thickness(14, 4, 14, 4), IsDefault = false, Margin = new Thickness(0, 0, 8, 0) };
+            var cancel = new Button { Content = "Cancel", Padding = new Thickness(14, 4, 14, 4), IsCancel = true };
+            buttons.Children.Add(save); buttons.Children.Add(cancel);
+            DockPanel.SetDock(buttons, Dock.Bottom); dp.Children.Add(buttons);
+            var box = new TextBox { Text = original, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, FontFamily = new FontFamily("Segoe UI"),
+                FontSize = 15, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            dp.Children.Add(box);
+            w.Content = dp;
+            save.Click += (s, e) =>
+            {
+                string p = scriptPath;
+                if (string.IsNullOrEmpty(p))
+                {
+                    string dir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Teleprompter");
+                    Directory.CreateDirectory(dir);
+                    p = System.IO.Path.Combine(dir, "script_" + DateTime.Now.ToString("yyyy-MM-dd_HHmm") + ".txt");
+                }
+                else BackupScript(p);
+                File.WriteAllText(p, box.Text, new UTF8Encoding(false));
+                double ratio = words.Count > 0 ? pos / words.Count : 0;
+                LoadScriptFile(p, 0);
+                pos = Math.Round(ratio * words.Count);
+                w.Close();
+            };
+            w.ShowDialog();
+        }
+
+        static void BackupScript(string p)
+        {
+            try
+            {
+                string dir = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(p), "_script_backups");
+                Directory.CreateDirectory(dir);
+                File.Copy(p, System.IO.Path.Combine(dir, System.IO.Path.GetFileNameWithoutExtension(p) + "_" +
+                    DateTime.Now.ToString("yyyyMMdd_HHmmss") + System.IO.Path.GetExtension(p)));
+            }
+            catch { }
+        }
+
+        // ---------------------------------------------------------- layout of words
+        void MeasureWords()
+        {
+            layoutDirty = false;
+            double w = Math.Max(100, textArea.ActualWidth - 44);
+            double left = 22;
+            if (cfg.Focus)
+            {   // narrow column as wide as the longest phrase, centred under the lens, lines left-aligned
+                text.Width = double.NaN;
+                text.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                w = Math.Min(w, Math.Ceiling(text.DesiredSize.Width) + 4);
+                left = Math.Max(4, (textArea.ActualWidth - w) / 2);
+            }
+            text.Width = w;
+            Canvas.SetLeft(text, left);
+            text.Measure(new Size(w, double.PositiveInfinity));
+            text.Arrange(new Rect(0, 0, w, text.DesiredSize.Height));
+            text.UpdateLayout();
+            int n = runs.Count;
+            top = new double[n]; lineFirst = new int[n]; lineNext = new int[n];
+            lineH = text.LineHeight > 0 ? text.LineHeight : cfg.FontSize * 1.22;
+            for (int i = 0; i < n; i++)
+            {
+                Rect r = runs[i].ContentStart.GetCharacterRect(LogicalDirection.Forward);
+                top[i] = r.Top;
+            }
+            int first = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (i > 0 && Math.Abs(top[i] - top[i - 1]) > 1) first = i;
+                lineFirst[i] = first;
+            }
+            int next = n;
+            for (int i = n - 1; i >= 0; i--)
+            {
+                lineNext[i] = next;
+                if (lineFirst[i] == i) next = i;
+            }
+            shownY = double.NaN; shownCur = -2;
+            double rl = ReadingY();
+            markL.Margin = new Thickness(4, rl + lineH / 2 - 7, 0, 0);
+            markR.Margin = new Thickness(0, rl + lineH / 2 - 7, 4, 0);
+            // fade: lines above the reading line dim out toward the top edge, slight fade at the bottom
+            double h = Math.Max(1, textArea.ActualHeight);
+            var g = new LinearGradientBrush { MappingMode = BrushMappingMode.Absolute, StartPoint = new Point(0, 0), EndPoint = new Point(0, h) };
+            g.GradientStops.Add(new GradientStop(Color.FromArgb(0x30, 0, 0, 0), 0));
+            g.GradientStops.Add(new GradientStop(Colors.Black, Math.Min(0.9, rl / h)));
+            g.GradientStops.Add(new GradientStop(Colors.Black, 0.82));
+            g.GradientStops.Add(new GradientStop(Color.FromArgb(0x50, 0, 0, 0), 1));
+            textCanvas.OpacityMask = g;
+        }
+
+        double ReadingY() { return 10 + cfg.ReadingLine * lineH - lineH * 0.15; }
+
+        double YFor(double p)
+        {
+            int n = runs.Count;
+            if (n == 0 || top == null) return 0;
+            if (p >= n) { int last = n - 1; return top[lineFirst[last]] + lineH; }
+            int i = (int)Math.Floor(Math.Max(0, p));
+            int a = lineFirst[i], b = lineNext[i];
+            double ya = top[a];
+            double yb = b < n ? top[b] : ya + lineH;
+            // in voice/manual mode the line holding the next word sits on the reading line;
+            // in speed mode we glide through the line as its words are read
+            if (cfg.Mode != "speed" || state != State.Running) return ya;
+            double t = (p - a) / Math.Max(1, b - a);
+            return ya + t * (yb - ya);
+        }
+
+        // ---------------------------------------------------------- main loop
+        void Tick(object sender, EventArgs e)
+        {
+            double now = clock.Elapsed.TotalSeconds;
+            double dt = lastTick > 0 ? Math.Min(0.1, now - lastTick) : 0.016;
+            lastTick = now;
+
+            if (layoutDirty && textArea.ActualWidth > 0) MeasureWords();
+            if (hwnd != IntPtr.Zero && BlackoutWanted() != blackoutOn) ApplyBlackout();
+            if (wf != null) { bool hear = state != State.Idle; if (wf.Listening != hear) wf.Listen(hear); }   // mic only during takes
+
+            switch (state)
+            {
+                case State.Countdown:
+                    {
+                        double left = countdownEnd - now;
+                        if (left <= 0) { ShowCountdown(null); state = State.Running; textStart = now; pausedTotal = 0; ResyncVoice();
+                            if (take != null && take.Recording) take.TextStartsAt = (DateTime.Now - take.RecStart).TotalSeconds; }
+                        else ShowCountdown(((int)Math.Ceiling(left)).ToString());
+                        break;
+                    }
+                case State.Running:
+                    if (cfg.Mode == "speed" && words.Count > 0)
+                    {
+                        int i = Math.Min(words.Count - 1, (int)pos);
+                        var w = words[i];
+                        double weight = 1 + (w.ParaEnd ? 1.2 : w.SentenceEnd ? 0.7 : w.Comma ? 0.3 : 0) + Math.Max(0, w.Norm.Length - 7) * 0.06
+                            + (i + 1 < words.Count && words[i + 1].PauseBefore ? 1.5 : 0);
+                        pos += dt * cfg.Wpm / 60.0 / weight;
+                    }
+                    else if (cfg.Mode == "voice" && words.Count > 0)
+                    {
+                        pos = predictor.Shown(now);
+                        if (predictor.Heard >= words.Count) pos = words.Count;
+                    }
+                    if (pos >= words.Count && words.Count > 0) { pos = words.Count; BeginEnding(); }
+                    break;
+                case State.Ending:
+                    if (now >= endingUntil) { ShowCountdown(null); FinishTake(); }
+                    else if (endingUntil < 1e9)
+                    {   // keep looking at the lens for a beat: the edit holds on you for a second after the last word
+                        countdown.FontSize = Math.Max(28, Math.Min(textArea.ActualHeight * 0.3, 60));
+                        countdown.Text = "hold • " + (int)Math.Ceiling(endingUntil - now);
+                        countdown.Visibility = Visibility.Visible; ((Border)countdown.Tag).Visibility = Visibility.Visible;
+                    }
+                    break;
+            }
+
+            // scroll (or, in focus mode, show the phrase holding the current word)
+            if (runs.Count > 0 && top != null)
+            {
+                double target = YFor(pos);
+                if (double.IsNaN(shownY)) shownY = target;
+                double k = cfg.Mode == "speed" && state == State.Running ? 1 : 1 - Math.Exp(-dt * (cfg.Focus ? 6 : 9));
+                shownY += (target - shownY) * k;
+                Canvas.SetTop(text, ReadingY() - shownY);
+                int cur = (int)Math.Floor(pos);
+                if (cur != shownCur) Highlight(cur);
+            }
+
+            micDot.Opacity = cfg.Mode == "voice" && VoiceOn() ? 0.25 + 0.75 * micLevel : 0.12;
+            micLevel *= 0.85;
+
+            if (now - lastStatus > 0.15) { lastStatus = now; UpdateStatus(now); }
+        }
+
+        // ---------------------------------------------------------- focus mode
+        TextBlock focusCur, focusNext; StackPanel focusBox;
+        List<int[]> phrases = new List<int[]>();
+        int focusShown = -2; State focusState;
+        static readonly HashSet<string> Weak = new HashSet<string> { "a", "an", "the", "to", "of", "in", "on", "and", "or", "but", "with",
+            "my", "our", "his", "her", "their", "that", "for", "at", "by", "from", "if", "when", "so", "he", "we", "i", "was", "is" };
+
+        void BuildPhrases()
+        {
+            phrases.Clear();
+            int max = Math.Max(8, cfg.FocusChars), start = 0, len = 0;
+            for (int i = 0; i < words.Count; i++)
+            {
+                len += words[i].Text.Length + (i > start ? 1 : 0);
+                string t = words[i].Text.TrimEnd('"', '”', '’', ')');
+                bool punct = t.EndsWith(",") || t.EndsWith(".") || t.EndsWith(";") || t.EndsWith(":") || t.EndsWith("?") || t.EndsWith("!") || words[i].ParaEnd;
+                bool last = i == words.Count - 1;
+                bool full = !last && len + 1 + words[i + 1].Text.Length > max;
+                bool nextHasCue = !last && (words[i + 1].Cue != null || words[i + 1].PauseBefore);
+                if (last || punct || full || nextHasCue)
+                {
+                    int end = i;
+                    // do not end a phrase on a small word ("the", "a", "to"): carry it to the next phrase
+                    if (full && !punct && end > start && Weak.Contains(words[end].Norm)) end--;
+                    phrases.Add(new[] { start, end });
+                    start = end + 1; i = end;
+                    len = 0;
+                }
+            }
+            focusShown = -2;
+        }
+
+        void ApplyFocusMode()
+        {
+            textCanvas.Visibility = Visibility.Visible;
+            markL.Visibility = markR.Visibility = Visibility.Visible;
+            focusBox.Visibility = Visibility.Collapsed;
+            if (words.Count > 0) BuildInlines();
+            focusCur.FontSize = cfg.FontSize * 1.1;
+            focusNext.FontSize = cfg.FontSize * 0.7;
+            focusShown = -2;
+        }
+
+        void ToggleFocus()
+        {
+            cfg.Focus = !cfg.Focus; ApplyFocusMode(); SaveSoon();
+            Toast(cfg.Focus ? "Focus mode: one phrase at a time under the lens (F to switch back)" : "Scrolling text");
+        }
+
+        void UpdateFocus(int cur)
+        {
+            if (phrases.Count == 0) { focusCur.Text = ""; focusNext.Text = ""; return; }
+            cur = Math.Max(0, Math.Min(words.Count - 1, cur));
+            if (cur == focusShown && state == focusState) return;
+            focusShown = cur; focusState = state;
+            int pi = phrases.FindIndex(ph => cur >= ph[0] && cur <= ph[1]);
+            if (pi < 0) pi = phrases.Count - 1;
+            var ph0 = phrases[pi];
+            focusCur.Inlines.Clear();
+            for (int i = ph0[0]; i <= ph0[1]; i++)
+            {
+                if (words[i].PauseBefore) focusCur.Inlines.Add(new Run("‖ ") { Foreground = Coral });
+                if (words[i].Cue != null)
+                    focusCur.Inlines.Add(new Run("(" + words[i].Cue + ") ") { Foreground = Coral, FontStyle = FontStyles.Italic, FontSize = cfg.FontSize * 0.5, BaselineAlignment = BaselineAlignment.Center });
+                focusCur.Inlines.Add(new Run(words[i].Text + (i < ph0[1] ? " " : ""))
+                    { Foreground = i < cur ? Spoken : (i == cur && state != State.Idle ? Current : Future) });
+            }
+            focusNext.Text = pi + 1 < phrases.Count ? string.Join(" ", Enumerable.Range(phrases[pi + 1][0], phrases[pi + 1][1] - phrases[pi + 1][0] + 1).Select(i => words[i].Text)) : "";
+        }
+
+        void Highlight(int cur)
+        {
+            int n = runs.Count;
+            int from = shownCur < 0 ? 0 : Math.Max(0, Math.Min(cur, shownCur) - 1);
+            int to = shownCur < 0 ? n - 1 : Math.Min(n - 1, Math.Max(cur, shownCur) + 1);
+            if (Math.Abs(cur - shownCur) > 60) { from = 0; to = n - 1; }
+            for (int i = from; i <= to; i++)
+                runs[i].Foreground = i < cur ? Spoken : (i == cur && state != State.Idle ? Current : Future);
+            shownCur = cur;
+        }
+
+        void UpdateStatus(double now)
+        {
+            bool recOn = take != null && take.Recording;
+            recDot.Fill = recOn ? Brushes.Red : (cfg.Record ? new SolidColorBrush(Color.FromRgb(0x70, 0x30, 0x30)) : Dim);
+            recDot.Opacity = recOn ? (0.55 + 0.45 * Math.Abs(Math.Sin(now * 3))) : 1;
+            string stateText;
+            switch (state)
+            {
+                case State.Arming: stateText = "starting camera"; break;
+                case State.Countdown: stateText = recOn ? "REC  countdown" : "countdown"; break;
+                case State.Running: stateText = recOn ? "REC" : "reading"; break;
+                case State.Paused: stateText = recOn ? "REC  paused" : "paused"; break;
+                case State.Ending: stateText = "saving"; break;
+                default: stateText = cfg.Record ? "ready to record" : "recording off"; break;
+            }
+            statusLeft.Text = (take != null ? "Take " + take.Number + "  " : (takeCount > 0 ? "Take " + takeCount + "  " : "")) + stateText;
+            statusMode.Text = cfg.Mode == "voice" ? "VOICE" : cfg.Mode == "speed" ? "SPEED " + cfg.Wpm : "MANUAL";
+            if (state == State.Idle) SetPill(mainBtn, cfg.Record ? "●  Record" : "▶  Start", Coral);
+            else if (state == State.Ending) SetPill(mainBtn, "Saving...", Dim);
+            else SetPill(mainBtn, "■  Stop", Brushes.White);
+            againBtn.Visibility = state == State.Idle && pos == 0 ? Visibility.Collapsed : Visibility.Visible;
+
+            double elapsed = 0;
+            if (state == State.Running || state == State.Paused || state == State.Ending)
+                elapsed = (state == State.Paused ? pausedAt : now) - textStart - pausedTotal;
+            int n = Math.Max(1, words.Count);
+            double rate = cfg.Mode == "speed" || elapsed < 8 || pos < 10 ? cfg.Wpm / 60.0 : pos / Math.Max(1, elapsed);
+            double total = elapsed + (n - Math.Min(pos, n)) / Math.Max(0.5, rate);
+            statusMid.Text = (elapsed > 0 ? FormatTime(elapsed) + "  /  " : "") + "~" + FormatTime(total) +
+                "   " + (int)Math.Round(100 * Math.Min(pos, n) / n) + "%";
+            statusMid.Foreground = cfg.TargetSeconds > 0 && total > cfg.TargetSeconds ? Coral : Dim;
+
+            if (now > toastUntil) toast.Text = "";
+        }
+
+        static string FormatTime(double s) { s = Math.Max(0, s); return ((int)s / 60) + ":" + ((int)s % 60).ToString("00"); }
+
+        void Toast(string msg, double seconds = 4)
+        {
+            toast.Text = msg;
+            toastUntil = clock.Elapsed.TotalSeconds + seconds;
+        }
+
+        void ShowCountdown(string s)
+        {
+            var back = (Border)countdown.Tag;
+            if (s == null) { back.Visibility = Visibility.Collapsed; countdown.Visibility = Visibility.Collapsed; return; }
+            countdown.FontSize = Math.Max(60, Math.Min(textArea.ActualHeight * 0.8, 160));
+            countdown.Text = s; countdown.Visibility = Visibility.Visible; back.Visibility = Visibility.Visible;
+        }
+
+        // ---------------------------------------------------------- takes
+        void StartPause()
+        {
+            double now = clock.Elapsed.TotalSeconds;
+            switch (state)
+            {
+                case State.Idle: BeginTake(); break;
+                case State.Countdown: countdownEnd = now; break;               // skip the rest of the countdown
+                case State.Running: state = State.Paused; pausedAt = now; Toast("Paused (Space to go on)"); break;
+                case State.Paused: pausedTotal += now - pausedAt; state = State.Running; ResyncVoice(); Toast(""); break;
+            }
+        }
+
+
+        void Restart()
+        {
+            if (state == State.Arming) return;
+            if (state != State.Idle)
+            {
+                Toast("Starting over");
+                EndTakeNow(() => { pos = 0; shownY = double.NaN; BeginTake(); });
+                return;
+            }
+            pos = 0; shownY = double.NaN;
+            BeginTake();
+        }
+
+        void StopTake()
+        {
+            if (state == State.Idle)
+            {
+                if (calibBox.Visibility == Visibility.Visible) ToggleCalibrate();
+                else if (((Border)help.Tag).Visibility == Visibility.Visible) ToggleHelp();
+                return;
+            }
+            if (state == State.Arming || state == State.Countdown) { EndTakeNow(null); return; }
+            BeginEnding();
+        }
+
+        void BeginEnding()
+        {
+            if (state == State.Ending) return;
+            state = State.Ending;
+            endingUntil = clock.Elapsed.TotalSeconds + (take != null && take.Recording ? cfg.Tail : 0);
+        }
+
+        void FinishTake() { EndTakeNow(null); }
+
+        void BeginTake()
+        {
+            if (words.Count == 0) { Toast("Load a script first (O, drop a file, or Ctrl+V)"); return; }
+            if (pos >= words.Count) pos = 0;
+            takeCount = NextTakeNumber();
+            take = new Take { Number = takeCount };
+            shownCur = -2;
+            Activate();
+            if (!cfg.Record) { StartCountdown(); return; }
+
+            state = State.Arming;
+            Action startRec = () =>
+            {
+                string dir = TakesDir();
+                Directory.CreateDirectory(dir);
+                string file = System.IO.Path.Combine(dir, TakeBase() + "_take_" + take.Number.ToString("00") + ".mp4");
+                rec.Send("start " + file, reply =>
+                {
+                    if (take == null || state != State.Arming) { if (reply.StartsWith("ok")) rec.Send("stop", null); return; }
+                    if (reply.StartsWith("ok start"))
+                    {
+                        string[] parts = reply.Split(new[] { ' ' }, 4);
+                        take.File = parts.Length >= 4 ? parts[3] : file;
+                        take.RecStart = DateTime.Now;
+                        take.Recording = true;
+                        StartCountdown();
+                    }
+                    else { Toast("Recording failed: " + reply.Substring(Math.Min(4, reply.Length)), 8); state = State.Idle; take = null; }
+                });
+            };
+            if (rec.InitCamera == CamKey()) startRec();
+            else
+            {
+                Toast("Starting camera...");
+                ClosePreview();
+                EnsureCamera(() => { if (state == State.Arming) startRec(); },
+                    err => { Toast("Camera failed: " + err, 10); state = State.Idle; take = null; });
+            }
+        }
+
+        void StartCountdown()
+        {
+            if (cfg.Mode == "voice" && !VoiceOn()) StartVoice();
+            hyp.Clear();
+            state = State.Countdown;
+            countdownEnd = clock.Elapsed.TotalSeconds + cfg.LeadIn;
+            shownCur = -2;
+        }
+
+        void EndTakeNow(Action then)
+        {
+            var t = take;
+            state = State.Idle;
+            ShowCountdown(null);
+            take = null;
+            shownCur = -2;
+            if (t == null) { if (then != null) then(); return; }
+            double readPct = words.Count > 0 ? 100.0 * Math.Min(pos, words.Count) / words.Count : 0;
+            if (t.Recording)
+            {
+                double length = (DateTime.Now - t.RecStart).TotalSeconds;
+                state = State.Ending;   // block new takes until the file is closed
+                endingUntil = double.MaxValue;
+                rec.Send("stop", reply =>
+                {
+                    state = State.Idle;
+                    string file = t.File;
+                    if (t.Bad && file != null && File.Exists(file))
+                    {
+                        string bad = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(file),
+                            System.IO.Path.GetFileNameWithoutExtension(file) + "_BAD.mp4");
+                        try { File.Move(file, bad); file = bad; } catch { }
+                    }
+                    LogTake(t, file, length, readPct);
+                    Toast(reply.StartsWith("ok") ? "Take " + t.Number + " saved" + (t.Bad ? " as BAD" : "") + ": " + System.IO.Path.GetFileName(file)
+                                                 : "Stop failed: " + reply, 6);
+                    if (then != null) then();
+                });
+            }
+            else
+            {
+                LogTake(t, null, 0, readPct);
+                if (then != null) then();
+            }
+        }
+
+        void Mark()
+        {
+            if (take == null) { Toast("Markers go into a running take"); return; }
+            double at = take.Recording ? (DateTime.Now - take.RecStart).TotalSeconds : 0;
+            take.Marks.Add(at);
+            Toast("Marker " + take.Marks.Count + " at " + FormatTime(at));
+        }
+
+        void MarkBad()
+        {
+            if (take != null) { take.Bad = !take.Bad; Toast(take.Bad ? "Take " + take.Number + " will be saved as BAD" : "Take " + take.Number + " not bad"); return; }
+            // after a take: flag the last saved file
+            string dir = TakesDir();
+            if (!Directory.Exists(dir)) return;
+            var last = new DirectoryInfo(dir).GetFiles(TakeBase() + "_take_*.mp4").Where(f => !f.Name.EndsWith("_BAD.mp4"))
+                .OrderByDescending(f => f.LastWriteTime).FirstOrDefault();
+            if (last == null) { Toast("No take to mark"); return; }
+            string bad = System.IO.Path.Combine(dir, System.IO.Path.GetFileNameWithoutExtension(last.Name) + "_BAD.mp4");
+            try { File.Move(last.FullName, bad); Toast(last.Name + " marked BAD"); AppendLog(new[] { "", System.IO.Path.GetFileName(bad), DateTime.Now.ToString("s"), "", "", "", "BAD (marked after)", "" }); }
+            catch (Exception ex) { Toast("Could not rename: " + ex.Message); }
+        }
+
+        string TakesDir()
+        {
+            string baseDir = !string.IsNullOrEmpty(scriptPath) ? System.IO.Path.GetDirectoryName(scriptPath)
+                : System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Teleprompter");
+            return System.IO.Path.Combine(baseDir, "takes");
+        }
+
+        string TakeBase()
+        {
+            if (string.IsNullOrEmpty(scriptPath)) return "take";
+            string n = System.IO.Path.GetFileNameWithoutExtension(scriptPath);
+            if (n.Equals("script", StringComparison.OrdinalIgnoreCase))
+                n = new DirectoryInfo(System.IO.Path.GetDirectoryName(scriptPath)).Name;
+            return Regex.Replace(n, @"[^\w\-]+", "_");
+        }
+
+        int NextTakeNumber()
+        {
+            int max = 0;
+            string dir = TakesDir();
+            if (Directory.Exists(dir))
+                foreach (var f in Directory.GetFiles(dir, TakeBase() + "_take_*"))
+                {
+                    var m = Regex.Match(System.IO.Path.GetFileName(f), @"_take_(\d+)");
+                    int v; if (m.Success && int.TryParse(m.Groups[1].Value, out v)) max = Math.Max(max, v);
+                }
+            return Math.Max(max, takeCount) + 1;
+        }
+
+        void LogTake(Take t, string file, double length, double readPct)
+        {
+            AppendLog(new[] {
+                t.Number.ToString(), file != null ? System.IO.Path.GetFileName(file) : "(not recorded)", DateTime.Now.ToString("s"),
+                length > 0 ? length.ToString("0.0", CultureInfo.InvariantCulture) : "",
+                t.TextStartsAt >= 0 ? t.TextStartsAt.ToString("0.0", CultureInfo.InvariantCulture) : "",
+                readPct.ToString("0", CultureInfo.InvariantCulture), t.Bad ? "BAD" : "",
+                string.Join(" ", t.Marks.Select(x => x.ToString("0.0", CultureInfo.InvariantCulture))) });
+        }
+
+        void AppendLog(string[] cols)
+        {
+            try
+            {
+                string dir = TakesDir(); Directory.CreateDirectory(dir);
+                string p = System.IO.Path.Combine(dir, "takes_log.csv");
+                bool fresh = !File.Exists(p);
+                using (var w = new StreamWriter(p, true, new UTF8Encoding(false)))
+                {
+                    if (fresh) w.WriteLine("take,file,saved_at,video_seconds,text_starts_at_seconds,read_percent,flag,markers_seconds");
+                    w.WriteLine(string.Join(",", cols.Select(c => c.Contains(",") ? "\"" + c + "\"" : c)));
+                }
+            }
+            catch { }
+        }
+
+        void OpenTakesFolder()
+        {
+            string dir = TakesDir(); Directory.CreateDirectory(dir);
+            Process.Start("explorer.exe", "\"" + dir + "\"");
+        }
+
+        // ---------------------------------------------------------- following
+        readonly List<string> hyp = new List<string>();
+
+        void SetMode(string mode)
+        {
+            cfg.Mode = mode;
+            if (mode == "voice") StartVoice(); else StopVoice();
+            if (mode != "speed") pos = Math.Floor(pos);
+            Toast(mode == "voice" ? "Following your voice" : mode == "speed" ? "Steady speed " + cfg.Wpm + " wpm (Up/Down)" : "Manual: arrows, PgUp/PgDn, wheel, clicker");
+            SaveSoon();
+        }
+
+        void Speed(int delta)
+        {
+            if (cfg.Mode != "speed") { SetMode("speed"); return; }
+            cfg.Wpm = Math.Max(60, Math.Min(260, cfg.Wpm + delta));
+            Toast(cfg.Wpm + " words a minute"); SaveSoon();
+        }
+
+        WhisperFollower wf;
+        bool VoiceOn() { return sr != null || wf != null; }
+
+        void StartVoice()
+        {
+            if (sr != null || wf != null) return;
+            // Preferred: Whisper on the GPU (much better on a far, hot camera mic). Falls back to Windows speech.
+            string py = System.IO.Path.GetFullPath(System.IO.Path.Combine(appDir, "..", "..", "tts", ".venv", "Scripts", "python.exe"));
+            string helper = System.IO.Path.Combine(appDir, "whisper_follow.py");
+            if (File.Exists(py) && File.Exists(helper))
+            {
+                try
+                {
+                    Toast("Loading the voice model (about 10 s)...", 15);
+                    wf = new WhisperFollower(py, helper, System.IO.Path.GetFullPath(System.IO.Path.Combine(appDir, "..", "..", "tts", "hf-cache")));
+                    wf.Device = MicCapture.Find(FollowMicName());
+                    wf.Line += line => Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (wf == null) return;
+                        if (line.StartsWith("hyp ")) OnHeard(line.Substring(4), false);
+                        else if (line.StartsWith("vad ")) predictor.Vad(line == "vad 1", clock.Elapsed.TotalSeconds);
+                        else if (line.StartsWith("level ")) { double l; if (double.TryParse(line.Substring(6), NumberStyles.Float, CultureInfo.InvariantCulture, out l)) micLevel = Math.Max(micLevel, l); }
+                        else if (line.StartsWith("ready")) Toast("Voice follow ready (" + line.Substring(5).Trim() + ")");
+                        else if (line == "exited") { Toast("Voice model stopped; using Windows speech", 8); wf = null; StartVoice(); }
+                    }));
+                    wf.Start();
+                    return;
+                }
+                catch (Exception ex) { Toast("Voice model failed (" + ex.Message + "); using Windows speech", 8); if (wf != null) wf.Stop(); wf = null; }
+            }
+            try
+            {
+                var eng = new SpeechRecognitionEngine(new CultureInfo("en-US"));
+                foreach (var g in Aligner.BuildGrammars(words, 0.3)) eng.LoadGrammar(g);
+                eng.SetInputToDefaultAudioDevice();
+                eng.SpeechHypothesized += (s, e) => { string t = e.Result.Text; Dispatcher.BeginInvoke(new Action(() => OnHeard(t, false))); };
+                eng.SpeechRecognized += (s, e) => { string t = e.Result.Text; Dispatcher.BeginInvoke(new Action(() => OnHeard(t, true))); };
+                eng.AudioLevelUpdated += (s, e) => { double l = e.AudioLevel / 100.0; Dispatcher.BeginInvoke(new Action(() => { micLevel = Math.Max(micLevel, Math.Min(1, l * 2.5)); })); };
+                eng.RecognizeAsync(RecognizeMode.Multiple);
+                sr = eng;
+            }
+            catch (Exception ex)
+            {
+                sr = null;
+                Toast("No microphone for voice follow (" + ex.Message + "); using steady speed", 8);
+                cfg.Mode = "speed";
+            }
+        }
+
+        void StopVoice()
+        {
+            if (wf != null) { var w = wf; wf = null; w.Stop(); }
+            if (sr == null) return;
+            var eng = sr; sr = null;
+            try { eng.RecognizeAsyncCancel(); } catch { }
+            ThreadPool.QueueUserWorkItem(_ => { try { Thread.Sleep(500); eng.Dispose(); } catch { } });
+        }
+
+        void OnHeard(string text, bool final)
+        {
+            if (cfg.Mode != "voice" || state != State.Running) return;
+            var tokens = Aligner.Tokens(text);
+            int p = predictor.Heard;
+            int np = Aligner.Align(tokens, words, p);
+            if (np > p) predictor.Confirm(np, clock.Elapsed.TotalSeconds);
+        }
+
+        string FollowMicName() { return cfg.FollowMic.Length > 0 ? cfg.FollowMic : cfg.Mic; }
+
+        void FillFollowMicMenu(MenuItem menu)
+        {
+            menu.Items.Clear();
+            var names = new List<string> { "" };
+            names.AddRange(MicCapture.DeviceNames());
+            foreach (string name in names)
+            {
+                string n = name;
+                var mi = new MenuItem { Header = n.Length == 0 ? "Same as the recording mic" : n, IsCheckable = true, IsChecked = n == cfg.FollowMic };
+                mi.Click += (s, e) =>
+                {
+                    cfg.FollowMic = n; SaveSoon();
+                    if (wf != null) { StopVoice(); StartVoice(); }
+                    Toast("Voice follow listens on: " + (FollowMicName().Length > 0 ? FollowMicName() : "Windows default mic"));
+                };
+                menu.Items.Add(mi);
+            }
+        }
+
+        readonly Predictor predictor =new Predictor { LagComp = -0.25, MaxAhead = 2 };   // tuned on a real take
+        void ResyncVoice() { predictor.Reset(words, (int)pos, clock.Elapsed.TotalSeconds); }
+
+        void StepLines(int dir)
+        {
+            if (runs.Count == 0 || top == null) return;
+            int i = Math.Max(0, Math.Min(runs.Count - 1, (int)pos));
+            if (dir > 0) { pos = lineNext[i] >= runs.Count ? runs.Count - 1 : lineNext[i]; }
+            else
+            {
+                int a = lineFirst[i];
+                pos = a > 0 ? lineFirst[a - 1] : 0;
+            }
+            if (state != State.Running || cfg.Mode != "speed") shownCur = -2;
+            ResyncVoice();
+        }
+
+        void StepSentence(int dir)
+        {
+            if (words.Count == 0) return;
+            int i = Math.Max(0, Math.Min(words.Count - 1, (int)pos));
+            if (dir > 0)
+            {
+                while (i < words.Count - 1 && !words[i].SentenceEnd) i++;
+                pos = Math.Min(words.Count - 1, i + 1);
+            }
+            else
+            {
+                // to the start of this sentence, or the previous one if already at a start
+                int j = i - 1;
+                if (j >= 0 && words[j].SentenceEnd) j--;
+                while (j >= 0 && !words[j].SentenceEnd) j--;
+                pos = j + 1;
+            }
+            ResyncVoice();
+        }
+
+        // ---------------------------------------------------------- misc commands
+        void ToggleRecord()
+        {
+            cfg.Record = !cfg.Record;
+            if (!cfg.Record && state == State.Idle) { rec.Send("release", null); rec.InitCamera = null; }
+            Toast(cfg.Record ? "Recording ON: Space records a take" : "Recording OFF: prompter only"); SaveSoon();
+        }
+
+        void ToggleMirror() { cfg.Mirror = !cfg.Mirror; mirror.ScaleX = cfg.Mirror ? -1 : 1; SaveSoon(); }
+
+        // ---------------------------------------------------------- blackout
+        // Black, click-through, never-activated windows under the strip. A bright monitor lights your face from
+        // below and shows up as a hot reflection in glass behind you; black screens remove both.
+        readonly List<Window> blackouts = new List<Window>();
+        string blackoutScreen;
+        bool blackoutOn;
+        bool BlackoutWanted() { return cfg.Blackout || (cfg.BlackoutTakes && (state != State.Idle || lightWin != null)); }
+        void FollowBlackout() { if (blackouts.Count > 0 && !cfg.BlackoutAll && hwnd != IntPtr.Zero && MyScreen().DeviceName != blackoutScreen) ApplyBlackout(); }
+        const int WS_EX_TRANSPARENT = 0x20, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x8000000, WS_EX_TOOLWINDOW = 0x80;
+        static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+
+        void ApplyBlackout()
+        {
+            foreach (var w in blackouts) w.Close();
+            blackouts.Clear();
+            blackoutOn = BlackoutWanted();
+            if (!blackoutOn || hwnd == IntPtr.Zero) return;
+            var mine = MyScreen(); blackoutScreen = mine.DeviceName;
+            foreach (var s in System.Windows.Forms.Screen.AllScreens)
+            {
+                if (!cfg.BlackoutAll && s.DeviceName != mine.DeviceName) continue;
+                var b = new Window { WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize, Background = Brushes.Black,
+                    Topmost = true, ShowInTaskbar = false, ShowActivated = false, Focusable = false, Title = "Teleprompter blackout",
+                    Width = 100, Height = 100, Left = 0, Top = 0 };
+                if (s.DeviceName == mine.DeviceName)
+                {   // the strip's screen doubles as a soft light: a 3 x 3 grid of panels, black unless Auto light chose them
+                    var g = new UniformGrid { Rows = PanelRows, Columns = PanelCols };
+                    panelCells = new Rectangle[PanelRows * PanelCols];
+                    for (int i = 0; i < panelCells.Length; i++) { panelCells[i] = new Rectangle { Fill = Brushes.Black }; g.Children.Add(panelCells[i]); }
+                    b.Content = g;
+                }
+                var bounds = s.Bounds;
+                b.SourceInitialized += (o, e) =>
+                {
+                    IntPtr h = new WindowInteropHelper(b).Handle;
+                    SetWindowLong(h, -20, GetWindowLong(h, -20) | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+                    SetWindowPos(h, HWND_TOPMOST, bounds.X, bounds.Y, bounds.Width, bounds.Height, SWP_NOACTIVATE);
+                };
+                b.Show();
+                blackouts.Add(b);
+            }
+            ShowPanel(panelOverride ?? (cfg.ScreenLight ? cfg.PanelLevels : null));
+            KeepStripOnTop();
+        }
+
+        // ---------------------------------------------------------- screen light panel
+        const int PanelRows = 3, PanelCols = 3;
+        Rectangle[] panelCells;
+        double[] panelOverride;          // used while Auto light measures; otherwise the saved levels
+        string[] panelColorsOverride;
+
+        void ShowPanel(double[] levels)
+        {
+            if (panelCells == null) return;
+            Color tint = Colors.White;
+            try { tint = (Color)ColorConverter.ConvertFromString(cfg.PanelTint); } catch { }
+            for (int i = 0; i < panelCells.Length; i++)
+            {
+                double v = levels != null && i < levels.Length ? Math.Max(0, Math.Min(1, levels[i])) : 0;
+                Color c = tint;
+                string[] cols = panelColorsOverride ?? cfg.PanelColors;
+                if (cols != null && i < cols.Length && !string.IsNullOrEmpty(cols[i]))
+                    try { c = (Color)ColorConverter.ConvertFromString(cols[i]); } catch { }
+                panelCells[i].Fill = v <= 0 ? Brushes.Black : new SolidColorBrush(Color.FromRgb((byte)(c.R * v), (byte)(c.G * v), (byte)(c.B * v)));
+            }
+        }
+
+        void KeepStripOnTop()
+        {
+            if (hwnd != IntPtr.Zero) SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | 0x2 /*NOMOVE*/);
+            foreach (var w in new[] { preview, lightWin })
+                if (w != null) { var ph = new WindowInteropHelper(w).Handle; SetWindowPos(ph, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | 0x2); }
+        }
+
+        // ---------------------------------------------------------- light check (K)
+        Window lightWin;
+        string autoSummary;
+        Button autoBtn, applyBtn;
+        void LightCheck()
+        {
+            if (state != State.Idle) { Toast("Light check is between takes"); return; }
+            if (lightWin != null) { lightWin.Activate(); RunLightCheck(); return; }
+            lightWin = new Window { Title = "Light check", Width = 1100, Height = 560, Topmost = true, Background = new SolidColorBrush(Color.FromRgb(0x10, 0x14, 0x16)) };
+            var grid = new Grid { Margin = new Thickness(12) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.6, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var pic = new Grid();
+            var img = new Image { Stretch = Stretch.Uniform };
+            var overlay = new Canvas();
+            var box = new Viewbox { Stretch = Stretch.Uniform, Child = new Grid { Children = { img, overlay } } };
+            pic.Children.Add(box);
+            var right = new DockPanel { Margin = new Thickness(14, 0, 0, 0) };
+            var again = new Button { Content = "Check again", Padding = new Thickness(14, 5, 14, 5), Margin = new Thickness(0, 0, 10, 0) };
+            var auto = new Button { Content = "Auto light", Padding = new Thickness(14, 5, 14, 5), Margin = new Thickness(0, 0, 10, 0),
+                ToolTip = "Scans the 9 screen areas (glare, reflections, which side of your face each one lights), then shapes the light in the chosen style. About 40 s." };
+            var apply = new Button { Content = "Apply style", Padding = new Thickness(14, 5, 14, 5),
+                ToolTip = "Uses the last scan and only reshapes the light for the chosen style. About 15 s." };
+            var styleBox = new ComboBox { Width = 150, Margin = new Thickness(0, 0, 10, 0) };
+            foreach (var st in LightStyle.All) styleBox.Items.Add(new ComboBoxItem { Content = st.Name, Tag = st.Id, ToolTip = st.About });
+            styleBox.SelectedIndex = Math.Max(0, Array.FindIndex(LightStyle.All, st => st.Id == cfg.LightStyle));
+            styleBox.SelectionChanged += (s, e) => { cfg.LightStyle = (string)((ComboBoxItem)styleBox.SelectedItem).Tag; SaveSoon(); };
+            var sideBox = new ComboBox { Width = 170 };
+            foreach (var kv in new[] { new[] { "auto", "Key: side the room lights" }, new[] { "left", "Key from your right" }, new[] { "right", "Key from your left" } })
+                sideBox.Items.Add(new ComboBoxItem { Content = kv[1], Tag = kv[0] });
+            sideBox.SelectedIndex = cfg.KeySide == "left" ? 1 : cfg.KeySide == "right" ? 2 : 0;
+            sideBox.SelectionChanged += (s, e) => { cfg.KeySide = (string)((ComboBoxItem)sideBox.SelectedItem).Tag; SaveSoon(); };
+            var pickers = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
+            pickers.Children.Add(new TextBlock { Text = "Style ", Foreground = Future, VerticalAlignment = VerticalAlignment.Center });
+            pickers.Children.Add(styleBox); pickers.Children.Add(sideBox);
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
+            buttons.Children.Add(again); buttons.Children.Add(auto); buttons.Children.Add(apply);
+            var bottom = new StackPanel(); bottom.Children.Add(pickers); bottom.Children.Add(buttons);
+            DockPanel.SetDock(bottom, Dock.Bottom);
+            var text = new TextBlock { Foreground = Future, FontFamily = new FontFamily("Segoe UI"), FontSize = 15, TextWrapping = TextWrapping.Wrap, Text = "Looking through the camera..." };
+            right.Children.Add(bottom);
+            right.Children.Add(new ScrollViewer { Content = text, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+            Grid.SetColumn(right, 1);
+            grid.Children.Add(pic); grid.Children.Add(right);
+            lightWin.Content = grid;
+            lightWin.Tag = new object[] { img, overlay, text };
+            again.Click += (s, e) => { if (!autoLightRunning) RunLightCheck(); };
+            autoBtn = auto; applyBtn = apply;
+            Action<bool> runAuto = remeasure =>
+            {
+                if (autoLightRunning) return;
+                again.IsEnabled = auto.IsEnabled = apply.IsEnabled = false;
+                AutoLight(text, () => { again.IsEnabled = auto.IsEnabled = apply.IsEnabled = true; autoSummary = text.Text; RunLightCheck(); }, remeasure);
+            };
+            auto.Click += (s, e) => runAuto(true);
+            apply.Click += (s, e) => runAuto(false);
+            lightWin.Closed += (s, e) => lightWin = null;
+            lightWin.Show();
+            {   // put it on another screen if there is one, so its own glow does not light you during the check
+                IntPtr lh = new WindowInteropHelper(lightWin).Handle;
+                var mine = MyScreen();
+                var other = System.Windows.Forms.Screen.AllScreens.FirstOrDefault(s => s.DeviceName != mine.DeviceName);
+                if (other != null)
+                {
+                    RECT lr; GetWindowRect(lh, out lr);
+                    int lw = lr.R - lr.L, lhh = lr.B - lr.T, wa = other.WorkingArea.Width, ha = other.WorkingArea.Height;
+                    SetWindowPos(lh, IntPtr.Zero, other.WorkingArea.X + Math.Max(0, (wa - lw) / 2), other.WorkingArea.Y + Math.Max(0, (ha - lhh) / 2), 0, 0, SWP_NOZORDER | SWP_NOSIZE);
+                }
+            }
+            RunLightCheck();
+        }
+
+        void RunLightCheck()
+        {
+            if (lightWin == null || autoLightRunning) return;
+            var parts = (object[])lightWin.Tag;
+            var img = (Image)parts[0]; var overlay = (Canvas)parts[1]; var text = (TextBlock)parts[2];
+            text.Text = "Looking through the camera" + (BlackoutWanted() ? " (screen blacked out, as it will be when recording)..." : "...");
+            string jpg = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_light.jpg");
+            Action snap = () =>
+            {
+                // give auto-exposure a moment to settle after the blackout / camera start
+                var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
+                t.Tick += (s, e) =>
+                {
+                    t.Stop();
+                    rec.Send("snap " + jpg, r1 =>
+                    {
+                        if (!r1.StartsWith("ok")) { text.Text = "Camera snapshot failed: " + r1; return; }
+                        rec.Send("face " + jpg, r2 =>
+                        {
+                            string faces = r2.StartsWith("ok face") ? r2.Substring(7).Trim() : "";
+                            LightReport rep;
+                            var stl = LightStyle.Get(cfg.LightStyle);
+                            try { rep = LightCheckAnalysis.Analyze(jpg, faces, cfg.ScreenLight ? stl.KeyFill : 1.0, stl.Name); }
+                            catch (Exception ex) { text.Text = "Could not analyse the picture: " + ex.Message; return; }
+                            var bi = new BitmapImage(); bi.BeginInit(); bi.CacheOption = BitmapCacheOption.OnLoad; bi.StreamSource = new MemoryStream(File.ReadAllBytes(jpg)); bi.EndInit();
+                            img.Source = bi; img.Width = rep.W; img.Height = rep.H;
+                            overlay.Width = rep.W; overlay.Height = rep.H; overlay.Children.Clear();
+                            Action<Int32Rect, Brush> mark = (rc, br) =>
+                            {
+                                var rr = new Rectangle { Width = rc.Width, Height = rc.Height, Stroke = br, StrokeThickness = Math.Max(3, rep.W / 300) };
+                                Canvas.SetLeft(rr, rc.X); Canvas.SetTop(rr, rc.Y); overlay.Children.Add(rr);
+                            };
+                            if (!rep.Face.IsEmpty) mark(rep.Face, Brushes.LimeGreen);
+                            foreach (var h in rep.HotSpots) mark(h, Coral);
+                            var sb = new StringBuilder();
+                            sb.AppendLine(rep.Fix.Count == 0 ? "Lighting looks good. Ready to record." : "To improve:");
+                            foreach (var f in rep.Fix) sb.AppendLine("• " + f);
+                            if (rep.Good.Count > 0) { sb.AppendLine(); sb.AppendLine("Already good:"); foreach (var g in rep.Good) sb.AppendLine("• " + g); }
+                            sb.AppendLine(); sb.AppendLine("Green box: your face. Orange boxes: hot spots. Change something, then press Check again, or press Auto light to light you with the screen.");
+                            if (autoSummary != null) { sb.AppendLine(); sb.AppendLine("--------"); sb.AppendLine(autoSummary); autoSummary = null; }
+                            text.Text = sb.ToString();
+                        });
+                    });
+                };
+                t.Start();
+            };
+            string key = CamKey();
+            if (rec.InitCamera == key) snap();
+            else EnsureCamera(snap, err => text.Text = "Camera failed: " + err);
+        }
+
+        // ---------------------------------------------------------- auto light
+        // Uses the screen behind the strip as a soft key light. Locks the camera, lights each of the 3 x 3 screen
+        // areas alone, keeps the ones that brighten the face without glasses glare or a reflection behind you, then
+        // sets brightness, exposure and white balance. About 30 seconds; sit as you will for the take.
+        volatile bool autoLightRunning;
+
+        string SendSync(string cmd, int ms = 20000)
+        {
+            string res = "err timeout"; var ev = new ManualResetEvent(false);
+            var sw = Stopwatch.StartNew();
+            Dispatcher.Invoke(new Action(() => rec.Send(cmd, r => { res = r; ev.Set(); })));
+            ev.WaitOne(ms);
+            try { File.AppendAllText(System.IO.Path.Combine(appDir, "autolight.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " " + cmd.Split(' ')[0] + " -> " + res + " (" + sw.ElapsedMilliseconds + " ms)" + Environment.NewLine); } catch { }
+            return res;
+        }
+
+        static readonly string[] AreaNames = { "top left", "top middle", "top right", "middle left", "centre", "middle right", "bottom left", "bottom middle", "bottom right" };
+
+        // remeasure = true: scan the 9 screen areas first (about 25 s). false: reuse the saved scan and only apply the style.
+        void AutoLight(TextBlock status, Action done, bool remeasure)
+        {
+            if (autoLightRunning || state != State.Idle) return;
+            if (!remeasure && cfg.MapD.Length != 36) remeasure = true;
+            autoLightRunning = true;
+            string jpg = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_autolight.jpg");
+            Action<string> say = msg => Dispatcher.BeginInvoke(new Action(() => status.Text = msg));
+            Action<double[], string[]> panel = (lv, cols) => Dispatcher.Invoke(new Action(() => { panelOverride = lv; panelColorsOverride = cols; ShowPanel(lv); }));
+            var white = Enumerable.Repeat("#FFFFFF", 9).ToArray();
+            var style = LightStyle.Get(cfg.LightStyle);
+            string keySide = cfg.KeySide;
+            var log = new StringBuilder();
+            new Thread(() =>
+            {
+                string result = null;
+                try
+                {
+                    say((remeasure ? "Auto light (" + style.Name + "): sit as you will for the take, look at the camera and hold still. About a minute." : "Applying " + style.Name + "...") + "\n\nStarting the camera...");
+                    panel(new double[9], white);
+                    string key = null;
+                    Dispatcher.Invoke(new Action(() => key = CamKey()));
+                    if (rec.InitCamera != key)
+                    {
+                        string r0 = SendSync("init " + key);
+                        if (!r0.StartsWith("ok init")) throw new Exception("camera: " + r0);
+                        rec.InitCamera = key;
+                    }
+                    // Manual exposure on this camera gives a black picture, so exposure stays automatic and every
+                    // measurement is relative to the room. White balance is unlocked while measuring, locked at the end.
+                    SendSync("camset exp=auto wb=auto");
+                    Thread.Sleep(remeasure ? 2500 : 1500);
+
+                    Int32Rect face = Int32Rect.Empty, home = Int32Rect.Empty;
+                    // every snapshot finds the face again; if it moved (looking down, leaning) wait and retake
+                    Func<LightMeas> shoot = null;
+                    shoot = () =>
+                    {
+                        for (int attempt = 0; ; attempt++)
+                        {
+                            string r = SendSync("snap " + jpg);
+                            if (!r.StartsWith("ok")) throw new Exception("snapshot: " + r);
+                            var fm2 = Regex.Match(SendSync("face " + jpg), @"(\d+),(\d+),(\d+),(\d+)");
+                            if (fm2.Success)
+                            {
+                                var f2 = new Int32Rect(int.Parse(fm2.Groups[1].Value), int.Parse(fm2.Groups[2].Value), int.Parse(fm2.Groups[3].Value), int.Parse(fm2.Groups[4].Value));
+                                bool still = home.IsEmpty || (Math.Abs((f2.X + f2.Width / 2) - (home.X + home.Width / 2)) < home.Width * 0.2 &&
+                                                              Math.Abs((f2.Y + f2.Height / 2) - (home.Y + home.Height / 2)) < home.Height * 0.2 &&
+                                                              Math.Abs(f2.Width - home.Width) < home.Width * 0.2);
+                                if (still) { face = f2; if (home.IsEmpty) home = f2; return LightCheckAnalysis.Measure(jpg, f2); }
+                            }
+                            if (attempt >= 6) throw new Exception("you moved or looked away too often. Sit as for the take, look at the camera and hold still, then run it again.");
+                            say("Hold still and look at the camera...");
+                            Thread.Sleep(1200);
+                        }
+                    };
+                    Func<LightMeas, double[]> rel = q => { double room = LightCheckAnalysis.RoomLevel(q, face); return q.Zone.Select(v => v / room).ToArray(); };
+                    var m0 = shoot();
+                    int glareLimit = Math.Max(20, face.Width * face.Height / 4 / 4 / 150);
+                    double[] baseZ = rel(m0), d; bool[] usable;
+
+                    if (remeasure)
+                    {
+                        log.AppendLine("Screen black: " + LightPlanner.Describe(baseZ, 0) + " (left/right as seen in the picture).");
+                        d = new double[36]; usable = new bool[9];
+                        for (int i = 0; i < 9; i++)
+                        {
+                            say(string.Format("Auto light: testing screen area {0} of 9 ({1})...", i + 1, AreaNames[i]));
+                            // a fresh black reference right before each area cancels the camera's drift
+                            panel(new double[9], white); Thread.Sleep(1000);
+                            var mb = shoot(); var zb = rel(mb);
+                            var lv = new double[9]; lv[i] = 1; panel(lv, white);
+                            Thread.Sleep(1200);
+                            var mi = shoot();
+                            var zi = rel(mi);
+                            for (int j = 0; j < 4; j++) d[i * 4 + j] = Math.Max(0, zi[j] - zb[j]);   // light only adds; negatives are noise
+                            double refl = LightCheckAnalysis.Reflection(mb, mi, face);
+                            int glare = mi.Glare - mb.Glare;
+                            double lift = (d[i * 4] + d[i * 4 + 1]) / 2 / Math.Max(0.01, (baseZ[0] + baseZ[1]) / 2);
+                            usable[i] = lift > 0.03 && refl < 0.35 && glare < glareLimit;
+                            log.AppendLine(string.Format("  {0,-13} face left +{1:0}%  right +{2:0}%  top +{3:0}%  bottom +{4:0}%  reflection {5:0.00}  glare {6} -> {7}",
+                                AreaNames[i], 100 * d[i * 4] / Math.Max(0.01, baseZ[0]), 100 * d[i * 4 + 1] / Math.Max(0.01, baseZ[1]),
+                                100 * d[i * 4 + 2] / Math.Max(0.01, baseZ[2]), 100 * d[i * 4 + 3] / Math.Max(0.01, baseZ[3]), refl, glare,
+                                usable[i] ? "use" : (refl >= 0.35 ? "skip (reflection)" : glare >= glareLimit ? "skip (glasses glare)" : "skip (too little)")));
+                        }
+                        if (!usable.Any(u => u)) throw new Exception("no screen area lights your face without glare or a reflection. Keep the screen black and add a lamp behind the monitor instead.\n\n" + log);
+                        double[] fd = d, fb = baseZ; bool[] fu = usable;
+                        Dispatcher.Invoke(new Action(() => { cfg.MapBase = (double[])fb.Clone(); cfg.MapD = fd; cfg.MapUsable = fu; SaveSoon(); }));
+                    }
+                    else { d = cfg.MapD; usable = cfg.MapUsable; }
+
+                    // key side: as asked, or the side the room already lights (so the light looks motivated)
+                    int keyZone = keySide == "left" ? 0 : keySide == "right" ? 1 : (baseZ[0] >= baseZ[1] ? 0 : 1);
+
+                    // plan, apply, measure, correct the model with what the camera actually saw, plan again
+                    string[] tints = null; double[] plan = null, z = null, predicted = null;
+                    for (int round = 0; round < 3; round++)
+                    {
+                        say(string.Format("{0}: shaping the light (round {1} of 3)...", style.Name, round + 1));
+                        plan = LightPlanner.Plan(baseZ, d, usable, style, keyZone, out tints);
+                        var eff = plan.Select((v, i) => v * LightPlanner.Lum(tints[i])).ToArray();
+                        predicted = LightPlanner.Predict(baseZ, d, eff);
+                        panel(plan, tints); Thread.Sleep(1400);
+                        var m = shoot(); z = rel(m);
+                        if (m.Glare - m0.Glare >= glareLimit * 2)
+                        {   // the combination flares the glasses: drop the strongest area and replan
+                            int worst = Enumerable.Range(0, 9).Where(i => usable[i]).OrderByDescending(i => plan[i]).First();
+                            usable = (bool[])usable.Clone(); usable[worst] = false;
+                            log.AppendLine("Dropped " + AreaNames[worst] + ": glare on your glasses with the other areas on.");
+                            continue;
+                        }
+                        // the model is linear; nudge the black-screen baseline by the miss so the next plan lands closer
+                        double err = 0;
+                        for (int j = 0; j < 4; j++) { err += Math.Abs(Math.Log(Math.Max(0.01, z[j]) / Math.Max(0.01, predicted[j]))); baseZ[j] += (z[j] - predicted[j]) * 0.8; }
+                        if (err < 0.12) break;
+                    }
+
+                    // white balance for the style's skin tone
+                    Func<LightMeas, double> rb = q => q.FaceR / Math.Max(1, q.FaceB);
+                    double bestWb = -1, bestErr = double.MaxValue, gotRb = 0;
+                    foreach (double cand in new double[] { 3400, 4000, 4600, 5200, 5800, 6400 })
+                    {
+                        say(string.Format("{0}: colour, trying white balance {1:0} K...", style.Name, cand));
+                        SendSync(string.Format(CultureInfo.InvariantCulture, "camset wb={0}", cand)); Thread.Sleep(1100);
+                        var mw = shoot(); double e2 = Math.Abs(rb(mw) - style.SkinRB);
+                        if (e2 < bestErr) { bestErr = e2; bestWb = cand; gotRb = rb(mw); }
+                    }
+                    SendSync(string.Format(CultureInfo.InvariantCulture, "camset wb={0}", bestWb)); Thread.Sleep(900);
+                    var mf = shoot();
+
+                    double[] fplan = plan; string[] ftints = tints; double fwb = bestWb;
+                    Dispatcher.Invoke(new Action(() =>
+                    {
+                        cfg.ScreenLight = true; cfg.PanelLevels = fplan; cfg.PanelColors = ftints;
+                        cfg.CamExposure = "auto"; cfg.CamWhiteBalance = fwb.ToString(CultureInfo.InvariantCulture);
+                        SaveSoon();
+                    }));
+                    var sb = new StringBuilder();
+                    sb.AppendLine(string.Format("{0} done: {1}.", style.Name, style.About));
+                    sb.AppendLine(string.Format("Got {0}.", LightPlanner.Describe(z, keyZone)));
+                    sb.AppendLine(string.Format("Aimed for key:fill {0:0.0}:1, top:bottom {1:0.00}, face {2:0.00}x the room. Key from {3}.",
+                        style.KeyFill, style.TopBottom, style.FaceRoom, keyZone == 0 ? "your right (picture-left)" : "your left (picture-right)"));
+                    sb.AppendLine(string.Format("Face {0:0}/255. Skin red/blue {1:0.00} (style aims for {2:0.00}); white balance locked at {3:0} K.", mf.FaceY, gotRb, style.SkinRB, fwb));
+                    double gotKF = z[keyZone] / Math.Max(0.01, z[1 - keyZone]);
+                    bool allOff = fplan.All(v => v <= 0.01);
+                    if (allOff)
+                        sb.AppendLine(string.Format("The screen stays dark: the room already gives this look ({0}) and your face is lit well enough.", LightPlanner.Describe(baseZ, keyZone)));
+                    else if (Enumerable.Range(0, 9).Where(i => fplan[i] > 0.01).All(i => d[i * 4 + keyZone] < d[i * 4 + 1 - keyZone]))
+                        sb.AppendLine(string.Format("The room light on {0} is the key; the screen lifts your face and fills the shadow side softly.", keyZone == 0 ? "your right" : "your left"));
+                    if (style.KeyFill > 1.3 && gotKF < style.KeyFill * 0.8)
+                        sb.AppendLine(string.Format("Contrast is {0:0.0}:1 of the style's {1:0.0}:1. Something lights your shadow side ({2}): the screen can only add light. Black out or turn away anything bright on {3} (a laptop screen, a window, a lamp), or make the key light on {4} stronger, then press Apply style.{5}",
+                            gotKF, style.KeyFill, keyZone == 0 ? "your left" : "your right", keyZone == 0 ? "your left" : "your right", keyZone == 0 ? "your right" : "your left",
+                            cfg.BlackoutAll ? "" : " Menu > Black out all screens blacks out the laptop during takes."));
+                    sb.AppendLine("Screen areas:");
+                    for (int i = 0; i < 9; i++)
+                        sb.AppendLine(string.Format("  {0,-13} {1}", AreaNames[i], !usable[i] ? "off (glare / reflection / no effect)" : fplan[i] <= 0.01 ? "off" : string.Format("{0:0}%  {1}", fplan[i] * 100, ftints[i])));
+                    if (log.Length > 0) { sb.AppendLine(); sb.Append(log); }
+                    result = sb.ToString();
+                }
+                catch (Exception ex)
+                {
+                    result = "Auto light stopped: " + ex.Message;
+                    SendSync("camset exp=auto wb=" + cfg.CamWhiteBalance);
+                }
+                finally
+                {
+                    autoLightRunning = false;
+                    string text = result;
+                    Dispatcher.BeginInvoke(new Action(() => { panelOverride = null; panelColorsOverride = null; ShowPanel(cfg.ScreenLight ? cfg.PanelLevels : null); status.Text = text; if (done != null) done(); }));
+                }
+            }) { IsBackground = true }.Start();
+        }
+
+        void ToggleScreenLight()
+        {
+            if (!cfg.ScreenLight && cfg.PanelLevels.All(v => v <= 0)) { Toast("Run Auto light first (K, then Auto light)"); return; }
+            cfg.ScreenLight = !cfg.ScreenLight; ShowPanel(cfg.ScreenLight ? cfg.PanelLevels : null); SaveSoon();
+            Toast(cfg.ScreenLight ? "Screen light on for takes" : "Screen light off (screen stays black during takes)");
+        }
+
+        void ResetCamera()
+        {
+            cfg.CamExposure = "auto"; cfg.CamWhiteBalance = "auto"; SaveSoon();
+            if (rec.InitCamera != null) rec.Send("camset exp=auto wb=auto", null);
+            Toast("Camera back to automatic exposure and white balance");
+        }
+
+        void ToggleBlackout()
+        {
+            cfg.Blackout = !cfg.Blackout; ApplyBlackout(); SaveSoon();
+            Toast(cfg.Blackout ? "Screen black until you press L again" : (cfg.BlackoutTakes ? "Blackout only during takes" : "Blackout off"));
+        }
+
+        void ToggleHelp()
+        {
+            var b = (Border)help.Tag;
+            b.Visibility = b.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        void ToggleCalibrate()
+        {
+            if (calibBox.Visibility == Visibility.Visible) { calibBox.Visibility = Visibility.Collapsed; SaveSettings(); Toast("Position saved"); return; }
+            // snap to the top edge of the screen the strip is on
+            var r = PxRect();
+            SetWindowPos(hwnd, IntPtr.Zero, r.L, MyScreen().Bounds.Y, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+            calibBox.Visibility = Visibility.Visible;
+        }
+
+        void TogglePreview()
+        {
+            if (preview != null) { ClosePreview(); return; }
+            if (state != State.Idle) { Toast("Preview is off during a take (keep your eyes up)"); return; }
+            preview = new Window { Title = "Framing", Width = 520, Height = 320, Topmost = true, WindowStyle = WindowStyle.ToolWindow,
+                Background = Brushes.Black, ShowInTaskbar = false };
+            previewImg = new Image { Stretch = Stretch.Uniform };
+            var g = new Grid(); g.Children.Add(previewImg);
+            var label = new TextBlock { Text = "Starting camera...", Foreground = Dim, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            g.Children.Add(label);
+            preview.Content = g;
+            preview.Closed += (s, e) => { if (previewTimer != null) previewTimer.Stop(); preview = null; };
+            preview.Show();
+            {   // beside the strip, on the same screen
+                var r = PxRect(); var area = MyScreen().WorkingArea;
+                IntPtr ph = new WindowInteropHelper(preview).Handle;
+                RECT pr; GetWindowRect(ph, out pr);
+                int pw = pr.R - pr.L;
+                int x = r.R + 10 + pw <= area.Right ? r.R + 10 : r.L - pw - 10;
+                SetWindowPos(ph, IntPtr.Zero, x, r.T, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+            }
+            string jpg = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_frame.jpg");
+            Action snap = null;
+            snap = () =>
+            {
+                if (preview == null || state != State.Idle) return;
+                rec.Send("snap " + jpg, reply =>
+                {
+                    if (preview == null) return;
+                    if (reply.StartsWith("ok"))
+                    {
+                        try
+                        {
+                            var bi = new BitmapImage();
+                            bi.BeginInit(); bi.CacheOption = BitmapCacheOption.OnLoad; bi.StreamSource = new MemoryStream(File.ReadAllBytes(jpg)); bi.EndInit();
+                            previewImg.Source = bi; label.Text = "";
+                        }
+                        catch { }
+                    }
+                    else label.Text = reply;
+                    previewTimer.Start();
+                });
+            };
+            previewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+            previewTimer.Tick += (s, e) => { previewTimer.Stop(); snap(); };
+            string key = CamKey();
+            if (rec.InitCamera == key) snap();
+            else EnsureCamera(snap, err => label.Text = "Camera failed: " + err);
+        }
+
+        void ClosePreview() { if (preview != null) { var p = preview; preview = null; p.Close(); } }
+
+        // ---------------------------------------------------------- keys
+        void OnKey(object sender, KeyEventArgs e)
+        {
+            bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+            Key k = e.Key == Key.System ? e.SystemKey : e.Key;
+            if (HandleKey(k, ctrl)) e.Handled = true;
+        }
+
+        // Also reachable from other programs: PostMessage(hwnd, WM_APP+1, virtualKey, ctrl ? 1 : 0)
+        // (a Stream Deck, foot pedal or script can drive the prompter this way).
+        bool HandleKey(Key k, bool ctrl)
+        {
+            bool handled = true;
+            if (ctrl)
+            {
+                if (k == Key.V) PasteScript();
+                else if (k == Key.Q) Close();
+                else if (k == Key.OemPlus || k == Key.Add) SetFont(cfg.FontSize + 4);
+                else if (k == Key.OemMinus || k == Key.Subtract) SetFont(cfg.FontSize - 4);
+                else handled = false;
+                return handled;
+            }
+            if (calibBox.Visibility == Visibility.Visible && (k == Key.Enter || k == Key.C)) { ToggleCalibrate(); return true; }
+            switch (k)
+            {
+                case Key.Space: StartPause(); break;
+                case Key.Home: Restart(); break;
+                case Key.Escape: case Key.End: StopTake(); break;
+                case Key.B: MarkBad(); break;
+                case Key.M: Mark(); break;
+                case Key.V: SetMode(cfg.Mode == "voice" ? "speed" : cfg.Mode == "speed" ? "manual" : "voice"); break;
+                case Key.Up: if (cfg.Mode == "speed" && state == State.Running) Speed(5); else StepLines(-1); break;
+                case Key.Down: if (cfg.Mode == "speed" && state == State.Running) Speed(-5); else StepLines(1); break;
+                case Key.PageUp: case Key.Left: StepSentence(-1); break;
+                case Key.PageDown: case Key.Right: StepSentence(1); break;
+                case Key.OemPlus: case Key.Add: SetFont(cfg.FontSize + 4); break;
+                case Key.OemMinus: case Key.Subtract: SetFont(cfg.FontSize - 4); break;
+                case Key.R: ToggleRecord(); break;
+                case Key.P: TogglePreview(); break;
+                case Key.O: OpenScript(); break;
+                case Key.E: EditScript(); break;
+                case Key.C: ToggleCalibrate(); break;
+                case Key.X: ToggleMirror(); break;
+                case Key.F: ToggleFocus(); break;
+                case Key.L: ToggleBlackout(); break;
+                case Key.K: LightCheck(); break;
+                case Key.S: if (lightWin != null && applyBtn != null && applyBtn.IsEnabled) applyBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); else handled = false; break;
+                case Key.A: if (lightWin != null && autoBtn != null && autoBtn.IsEnabled) autoBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); else handled = false; break;
+                case Key.T: OpenTakesFolder(); break;
+                case Key.F1: case Key.OemQuestion: ToggleHelp(); break;
+                case Key.H: WindowState = WindowState.Minimized; break;
+                case Key.F5: StartPause(); break;   // some clickers send F5 to start a show
+                default: handled = false; break;
+            }
+            return handled;
+        }
+
+        protected override void OnPreviewMouseWheel(MouseWheelEventArgs e)
+        {
+            if ((Keyboard.Modifiers & ModifierKeys.Control) != 0) { SetFont(cfg.FontSize + (e.Delta > 0 ? 2 : -2)); e.Handled = true; return; }
+            base.OnPreviewMouseWheel(e);
+        }
+
+        // ---------------------------------------------------------- shutdown
+        void Shutdown()
+        {
+            CompositionTarget.Rendering -= Tick;
+            if (take != null && take.Recording) { rec.Send("stop", null); LogTake(take, take.File, (DateTime.Now - take.RecStart).TotalSeconds, 0); }
+            take = null;
+            ClosePreview();
+            foreach (var w in blackouts) w.Close();
+            blackouts.Clear();
+            SaveSettings();
+            StopVoice();
+            if (hwnd != IntPtr.Zero) for (int i = 1; i <= 11; i++) UnregisterHotKey(hwnd, i);
+            rec.Quit();
+        }
+    }
+
+    public static class App
+    {
+        public static void Run(string appDir, string scriptArg)
+        {
+            var app = new Application();
+            app.DispatcherUnhandledException += (s, e) =>
+            {
+                try { File.AppendAllText(System.IO.Path.Combine(appDir, "error.log"), DateTime.Now.ToString("s") + " " + e.Exception + "\r\n"); } catch { }
+                MessageBox.Show(e.Exception.Message + "\n\nDetails in error.log", "Teleprompter", MessageBoxButton.OK, MessageBoxImage.Warning);
+                e.Handled = true;
+            };
+            app.Run(new PrompterWindow(appDir, scriptArg));
+        }
+    }
+}
