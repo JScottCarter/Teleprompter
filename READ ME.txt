@@ -104,5 +104,17 @@ WHISPER ENVIRONMENT (voice follow, subtitles, voice cleanup)
 EDITING A TAKE (run from this folder)
   blender.exe -b --factory-startup -P edit_take.py -- --take take.mp4 --crop 318,180,1320 --srt take.srt [--burn]
      prints the cut it chose, e.g. "cut 4.54 to 82.22 s"
+  Faster in Balanced power mode (77 s -> 44 s on this laptop): put the Blender project's launcher in front,
+  powershell -File ..\Blender\tools\run_fast.ps1 "<blender.exe>" -b --factory-startup -P edit_take.py -- ...
+  It stops Windows parking a background Blender on the slow cores. Make Podcast.bat already uses it.
   <tts>\.venv\Scripts\python.exe take_srt.py --wav take.wav --script script.txt --out take.srt --start 4.54 --end 82.22
      (give take_srt the same start and end as the edit; set HF_HOME=<tts>\hf-cache)
+
+
+PODCAST (audio only)
+  Record each segment as its own script (name them ..._part1.txt, ..._part2.txt) so a stumble only costs that part.
+  Pick the best take of each part and drag them all onto "Make Podcast.bat". It trims each take to the first and last
+  word (skipping the countdown), joins them with a short pause, cleans the voice, sets -16 LUFS and writes
+  podcast.wav + podcast.mp3 in a "podcast" folder beside the takes. The last line shows the length vs 7-9 minutes.
+  Exact cuts: edit_podcast.py --seg "take.mp4@4.5-130.2" (seconds).
+

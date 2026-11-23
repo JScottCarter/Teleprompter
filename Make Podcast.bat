@@ -1,0 +1,20 @@
+@echo off
+rem Drag the chosen takes (one per segment) onto this file. They are joined in FILE-NAME order,
+rem trimmed to the first and last word, cleaned, set to -16 LUFS, and saved as podcast.wav + podcast.mp3
+rem in a "podcast" folder beside the takes folder. Name segment scripts part1, part2, ... so the order is right.
+if "%~1"=="" (echo Drag one take per segment onto this file. & pause & exit /b)
+set "BL=%~dp0..\Blender\blender-5.2.3\blender.exe"
+rem Runs Blender through run_fast.ps1 (no Windows power throttling, Above Normal priority) when it is there.
+set "RUN="
+if exist "%~dp0..\Blender\tools\run_fast.ps1" set RUN=powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\Blender\tools\run_fast.ps1"
+set ARGS=
+:loop
+if "%~1"=="" goto run
+set ARGS=%ARGS% --seg "%~1"
+shift
+goto loop
+:run
+%RUN% "%BL%" -b --factory-startup -P "%~dp0edit_podcast.py" -- --sort --clean %ARGS%
+echo.
+echo Done. Check the length line above against 7-9 minutes.
+pause
