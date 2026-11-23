@@ -122,6 +122,7 @@ ap.add_argument("--name")
 ap.add_argument("--lufs", type=float, default=-14.0)
 ap.add_argument("--gamma", type=float, default=1.15)
 ap.add_argument("--fade", type=float, default=0.08, help="audio fade at each cut, seconds")
+ap.add_argument("--cut", help="stretches to remove, in take seconds: 45.6-51.1[,70.2-71.0] (jump cuts, short audio fades)")
 ap.add_argument("--crop", help="x,y,w in take pixels: the 16:9 window to keep (height = w*9/16), enlarged to full frame")
 ap.add_argument("--clean", action="store_true", help="run voice_clean.py on the voice (EQ, air, room tone) before mixing")
 ap.add_argument("--srt")
@@ -158,7 +159,24 @@ last_word = runs[-1][1] * 0.02 if runs else len(x) / FS
 if a.start is None: a.start = max(0.0, first_word - a.lead)
 if a.end is None: a.end = min(len(x) / FS, last_word + a.hold)
 print("EDIT first word %.2f s, last word %.2f s -> cut %.2f to %.2f s" % (first_word, last_word, a.start, a.end))
-x = x[int(a.start * FS):int(a.end * FS)].copy()
+# the pieces to keep, snapped to video frames so picture and sound stay in step
+_clip = bpy.data.movieclips.load(os.path.abspath(a.take)); FPS = _clip.fps or 30.0; bpy.data.movieclips.remove(_clip)
+snap = lambda t: round(t * FPS) / FPS
+a.start, a.end = snap(a.start), snap(a.end)
+keep, t = [], a.start
+for part in (a.cut.split(",") if a.cut else []):
+    c0, c1 = sorted(snap(float(v)) for v in part.strip().split("-"))
+    if c1 <= t or c0 >= a.end: continue
+    if c0 > t: keep.append((t, c0))
+    t = max(t, c1)
+if t < a.end: keep.append((t, a.end))
+if len(keep) > 1: print("EDIT keeping " + ", ".join("%.2f-%.2f" % k for k in keep))
+pieces = [x[int(round(k0 * FS)):int(round(k1 * FS))].copy() for k0, k1 in keep]
+jf = int(0.012 * FS)                                  # 12 ms fade either side of each jump cut: no click
+for i in range(len(pieces)):
+    if i > 0: pieces[i][:jf] *= np.linspace(0, 1, jf)
+    if i < len(pieces) - 1: pieces[i][-jf:] *= np.linspace(1, 0, jf)
+x = np.concatenate(pieces)
 nf = int(a.fade * FS)
 ramp = np.linspace(0, 1, nf)
 x[:nf] *= ramp
@@ -198,16 +216,21 @@ sc.render.resolution_x, sc.render.resolution_y = clip.size[0], clip.size[1]
 sc.render.resolution_percentage = 100
 bpy.data.movieclips.remove(clip)
 sed = sc.sequence_editor_create()
-first, last = int(round(a.start * fps)), int(round(a.end * fps))
-mv = sed.strips.new_movie("take", take, channel=2, frame_start=1 - first)
-mv.frame_offset_start = first
-mv.frame_offset_end = max(0, mv.frame_duration - last)
-if abs(a.gamma - 1.0) > 1e-3:
+strips, cursor = [], 1
+for k0, k1 in keep:                                   # one strip per kept piece, butted together (jump cuts)
+    f0, f1 = int(round(k0 * fps)), int(round(k1 * fps))
+    st = sed.strips.new_movie("take%02d" % len(strips), take, channel=2, frame_start=cursor - f0)
+    st.frame_offset_start = f0
+    st.frame_offset_end = max(0, st.frame_duration - f1)
+    strips.append(st); cursor += f1 - f0
+total_frames = cursor - 1
+for mv in strips:
+  if abs(a.gamma - 1.0) > 1e-3:
     mod = mv.modifiers.new("brighten", "COLOR_BALANCE")
     cb = mod.color_balance
     cb.correction_method = "LIFT_GAMMA_GAIN"
     cb.gamma = (a.gamma, a.gamma, a.gamma)
-if a.crop:
+  if a.crop:
     # keep a 16:9 window of the take and enlarge it to the full frame (talking-head framing)
     cx0, cy0, cw = [float(v) for v in a.crop.split(",")]
     W, H = sc.render.resolution_x, sc.render.resolution_y
@@ -216,7 +239,7 @@ if a.crop:
     mv.transform.scale_x = mv.transform.scale_y = s
     mv.transform.offset_x = -((cx0 + cw / 2) - W / 2) * s
     mv.transform.offset_y = ((cy0 + ch / 2) - H / 2) * s          # Blender's y points up
-    print("EDIT crop %d,%d %dx%d -> x%.2f" % (cx0, cy0, cw, ch, s))
+if a.crop: print("EDIT crop %d,%d %dx%d -> x%.2f" % (cx0, cy0, cw, ch, s))
 if a.burn and a.srt:
     # captions drawn into the picture: white text on a soft dark box, bottom centre, one SRT cue at a time
     import re
@@ -244,8 +267,8 @@ if a.burn and a.srt:
         c.anchor_x, c.anchor_y = "CENTER", "BOTTOM"; c.alignment_x = "CENTER"
     print("EDIT burned in %d caption cues" % len(blocks))
 snd = sed.strips.new_sound("voice", voice, channel=1, frame_start=1)
-sc.frame_start, sc.frame_end = 1, last - first
-print("EDIT frames %d (%.2f s) at %d fps, movie strip %d..%d" % (sc.frame_end, sc.frame_end / fps, fps, mv.frame_final_start, mv.frame_final_end))
+sc.frame_start, sc.frame_end = 1, total_frames
+print("EDIT frames %d (%.2f s) at %d fps, %d piece(s)" % (sc.frame_end, sc.frame_end / fps, fps, len(strips)))
 
 for ws in bpy.data.workspaces:
     if hasattr(ws, "sequencer_scene"):

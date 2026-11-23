@@ -38,6 +38,15 @@ from transformers import pipeline
 w = wave.open(a.wav)
 x = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float32) / 32768
 sr = w.getframerate()
+if w.getnchannels() > 1:
+    x = x.reshape(-1, w.getnchannels()).mean(axis=1)
+if sr != 16000:
+    # resample here (scipy): Whisper's own resampler goes through librosa/numba, which Smart App Control blocks
+    from math import gcd
+    from scipy.signal import resample_poly
+    g = gcd(sr, 16000)
+    x = resample_poly(x, 16000 // g, sr // g).astype(np.float32)
+    sr = 16000
 asr = pipeline("automatic-speech-recognition", model="openai/whisper-small.en",
                device=0 if torch.cuda.is_available() else -1, chunk_length_s=25)
 chunks = asr({"raw": x, "sampling_rate": sr}, return_timestamps="word")["chunks"]

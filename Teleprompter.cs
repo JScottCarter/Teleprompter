@@ -415,6 +415,17 @@ namespace Prompter
         {
             Advance(t);
             if (words == null || words.Count == 0) return Heard;
+            // Finished the sentence but its last word or two were not recognised (a reading change like "them" for
+            // "him"): after a short pause, count the sentence as done so the highlight moves to the next line
+            // instead of waiting for a word that already went by.
+            if (!talking)
+            {
+                int end = SentenceEndFrom(Heard);
+                if (end - Heard <= 1 && shown >= end && t - talkStopAt >= 0.6 && talkStopAt > heardAt - 3 && end + 1 < words.Count)
+                {
+                    Heard = end + 1; heardAt = t; shown = Heard; crossFrom = -1;
+                }
+            }
             double since = (talking ? t : Math.Max(heardAt, talkStopAt)) - heardAt;
             double ahead = Math.Min(MaxAhead, rate * Math.Max(0, since + LagComp));
             // do not run into the next sentence before the speaker is confirmed there,
