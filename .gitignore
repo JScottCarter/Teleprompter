@@ -2,3 +2,4 @@ settings.json
 *.log
 __pycache__/
 _build/
+looks/_active.txt

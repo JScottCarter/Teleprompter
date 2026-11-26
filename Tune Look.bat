@@ -1,10 +1,12 @@
 @echo off
 rem Drag a take (.mp4) onto this file. Blender opens on the take with the Look sliders on the right
 rem (Lightroom's controls: Temperature, Exposure, Contrast, Highlights, Shadows ...). Drag them, the picture updates.
-rem Ctrl+S to save, then close Blender: your values become the look (looks\webcam_warm.json) for every edit.
+rem Ctrl+S to save, then close Blender: your values become the look (the look picked in the Look window, looks\_active.txt) for every edit.
 if "%~1"=="" (echo Drag a take .mp4 onto this file. & pause & exit /b)
 set "BL=%~dp0..\Blender\blender-5.2.3\blender.exe"
-set "LOOK=%~dp0looks\webcam_warm.json"
+set "LOOKNAME=evening"
+if exist "%~dp0looks\_active.txt" set /p LOOKNAME=<"%~dp0looks\_active.txt"
+set "LOOK=%~dp0looks\%LOOKNAME%.json"
 set "EDIT=%~dp1..\edit"
 set "GRADE=%EDIT%\%~n1_grade.blend"
 echo Building the grade file for %~nx1 ...

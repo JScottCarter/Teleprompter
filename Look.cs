@@ -124,7 +124,22 @@ namespace Prompter
     // ------------------------------------------------------------------ the window
     public class LookWindow : Window
     {
-        readonly string appDir, takesDir, blender, python, hfHome, lookFile;
+        readonly string appDir, takesDir, blender, python, hfHome;
+        string lookFile;                      // looks\<name>.json; looks\_active.txt names the one Edit Take uses
+        ComboBox lookBox;
+        string LooksDir { get { return System.IO.Path.Combine(appDir, "looks"); } }
+        string LookName { get { return System.IO.Path.GetFileNameWithoutExtension(lookFile); } }
+
+        // the look new edits use: looks\_active.txt, else evening, else the first look there is
+        public static string ActiveLook(string appDir)
+        {
+            string dir = System.IO.Path.Combine(appDir, "looks"), name = "evening";
+            try { string a = File.ReadAllText(System.IO.Path.Combine(dir, "_active.txt")).Trim(); if (a.Length > 0) name = a; } catch { }
+            string f = System.IO.Path.Combine(dir, name + ".json");
+            if (File.Exists(f)) return f;
+            var any = Directory.Exists(dir) ? Directory.GetFiles(dir, "*.json").OrderBy(x => x).FirstOrDefault() : null;
+            return any ?? f;
+        }
         readonly Action<string, Action<string>> snapshot;   // (jpg path, reply "ok..." or "err ...") from the strip's camera
         public event Action<bool> LiveChanged;              // the strip skips the light box flash for Live snapshots
         bool camMode, snapping; string camJpg, camDepth; int snapN; Process camDepthJob;
@@ -147,12 +162,13 @@ namespace Prompter
         {
             this.appDir = appDir; this.takesDir = takesDir; this.blender = blender; this.python = python; this.hfHome = hfHome;
             this.snapshot = snapshot;
-            lookFile = System.IO.Path.Combine(appDir, "looks", "webcam_warm.json");
+            lookFile = ActiveLook(appDir);
             Title = "Look: grade a take like Lightroom";
             Width = 1500; Height = 900; Background = Bg; Foreground = Fg;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             Content = Build();
             LoadLook();
+            FillLooks();
             FillTakes();
             Closed += (s, e) => { server.Stop(); if (liveTimer != null) liveTimer.Stop(); try { if (camDepthJob != null && !camDepthJob.HasExited) camDepthJob.Kill(); } catch { } };
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) Close(); };
@@ -215,6 +231,28 @@ namespace Prompter
             var right = new DockPanel { Background = Panel };
             var buttons = new StackPanel { Margin = new Thickness(10) };
             DockPanel.SetDock(buttons, Dock.Bottom);
+            var lookRow = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            lookRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            lookRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            lookRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var lookLabel = new TextBlock { Text = "Look", Foreground = Fg, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            lookBox = new ComboBox { VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "The look you pick here is the one Edit Take uses (one per place: evening, office, ...)" };
+            lookBox.SelectionChanged += (s, e) =>
+            {
+                var it = lookBox.SelectedItem as string; if (it == null || it == LookName) return;
+                if (dirty && MessageBox.Show(this, "Discard the unsaved changes to '" + LookName + "'?", "Look", MessageBoxButton.OKCancel) != MessageBoxResult.OK)
+                { lookBox.SelectedItem = LookName; return; }
+                lookFile = System.IO.Path.Combine(LooksDir, it + ".json");
+                SetActive(); LoadLook(); Render();
+                SetStatus("Look '" + it + "'. Edit Take uses it from now on.");
+            };
+            var newBtn = new Button { Content = "New...", Padding = new Thickness(10, 3, 10, 3), Margin = new Thickness(6, 0, 0, 0),
+                ToolTip = "Save the sliders as a new named look (for another place or light)" };
+            newBtn.Click += (s, e) => NewLook();
+            Grid.SetColumn(lookLabel, 0); Grid.SetColumn(lookBox, 1); Grid.SetColumn(newBtn, 2);
+            lookRow.Children.Add(lookLabel); lookRow.Children.Add(lookBox); lookRow.Children.Add(newBtn);
+            buttons.Children.Add(lookRow);
             var row1 = new UniformGrid { Columns = 2, Margin = new Thickness(0, 0, 0, 6) };
             var reset = Btn("Reset all", "Every slider back to zero (no look)");
             reset.Click += (s, e) => { loading = true; foreach (var c in LookControl.All) sliders[c.Name].Value = c.Def; loading = false; Changed(); };
@@ -222,7 +260,7 @@ namespace Prompter
             reload.Click += (s, e) => { LoadLook(); Render(); };
             row1.Children.Add(reset); row1.Children.Add(reload);
             buttons.Children.Add(row1);
-            saveBtn = Btn("Save look", "Every new edit uses it (looks\\webcam_warm.json)");
+            saveBtn = Btn("Save look", "Saves the sliders into the look picked above; Edit Take uses it");
             saveBtn.Click += (s, e) => SaveLook();
             buttons.Children.Add(saveBtn);
             depthNote = new TextBlock { Foreground = Dim, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 4), FontSize = 12 };
@@ -337,14 +375,54 @@ namespace Prompter
                 {   // keep the previous look, like the script backups
                     string bdir = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(lookFile), "_backups");
                     Directory.CreateDirectory(bdir);
-                    File.Copy(lookFile, System.IO.Path.Combine(bdir, "webcam_warm_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".json"));
+                    File.Copy(lookFile, System.IO.Path.Combine(bdir, LookName + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".json"));
                 }
                 var lines = LookControl.All.Select(c => " \"" + c.Name + "\": " + Math.Round(sliders[c.Name].Value, 3).ToString(CultureInfo.InvariantCulture));
                 File.WriteAllText(lookFile, "{\n" + string.Join(",\n", lines) + "\n}\n", new UTF8Encoding(false));
                 dirty = false; saveBtn.Content = "Save look";
-                SetStatus("Look saved. Every new edit uses it.");
+                SetActive();
+                SetStatus("Look '" + LookName + "' saved. Edit Take uses it.");
             }
             catch (Exception ex) { SetStatus("Could not save: " + ex.Message); }
+        }
+
+        void FillLooks()
+        {
+            loading = true;
+            lookBox.Items.Clear();
+            if (Directory.Exists(LooksDir))
+                foreach (var f in Directory.GetFiles(LooksDir, "*.json").OrderBy(x => x))
+                    lookBox.Items.Add(System.IO.Path.GetFileNameWithoutExtension(f));
+            if (!lookBox.Items.Contains(LookName)) lookBox.Items.Add(LookName);
+            lookBox.SelectedItem = LookName;
+            loading = false;
+        }
+
+        void SetActive()
+        {
+            try { Directory.CreateDirectory(LooksDir); File.WriteAllText(System.IO.Path.Combine(LooksDir, "_active.txt"), LookName + Environment.NewLine); } catch { }
+        }
+
+        void NewLook()
+        {
+            var w = new Window { Title = "New look", Width = 340, SizeToContent = SizeToContent.Height, Owner = this,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize, Background = Panel };
+            var sp = new StackPanel { Margin = new Thickness(12) };
+            sp.Children.Add(new TextBlock { Text = "Name (a place or light, e.g. office, kitchen, daylight):", Foreground = Fg, TextWrapping = TextWrapping.Wrap });
+            var tb = new TextBox { Margin = new Thickness(0, 6, 0, 10), Background = Bg, Foreground = Fg };
+            sp.Children.Add(tb);
+            var ok = new Button { Content = "Save", IsDefault = true, Padding = new Thickness(14, 4, 14, 4), HorizontalAlignment = HorizontalAlignment.Right };
+            ok.Click += (s, e) => { w.DialogResult = true; };
+            sp.Children.Add(ok); w.Content = sp;
+            w.Loaded += (s, e) => tb.Focus();
+            if (w.ShowDialog() != true) return;
+            string name = new string(tb.Text.Trim().Select(ch => char.IsLetterOrDigit(ch) || ch == '-' || ch == '_' ? ch : '_').ToArray()).Trim('_');
+            if (name.Length == 0 || name.StartsWith("_")) { SetStatus("Give the look a name."); return; }
+            string f = System.IO.Path.Combine(LooksDir, name + ".json");
+            if (File.Exists(f) && MessageBox.Show(this, "Replace the look '" + name + "'? (the old one goes to looks\\_backups)", "Look", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+            lookFile = f;
+            SaveLook();
+            FillLooks();
         }
 
         // ---------------------------------------------------------- takes

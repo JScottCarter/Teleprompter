@@ -78,8 +78,11 @@ LOOK (G, between takes): grade a take like Lightroom
   (Background Blur, Focus Depth, Focus Falloff). The picture is drawn by Blender running in the background, so it
   is exactly what the final video will look like (about 1 s per change, 15 s to start).
   Drag the time bar to check other moments. Before (or the \ key) shows the take without the look.
-  Double-click a slider to reset it. Save look writes looks\webcam_warm.json (old ones go to looks\_backups);
-  every edit uses it.
+  Double-click a slider to reset it.
+  Looks are named, one per place or light (evening = the lamp-lit room, office = the daylight office with the blue
+  wall). Pick one at the top of the buttons; Edit Take uses the picked look (looks\_active.txt). Save look saves
+  the sliders into it (the old version goes to looks\_backups); New... saves them as a new named look.
+  In a bright room keep Background Blur at 0: the blur smears the bright wall over everything and looks hazy.
   Find depth: needed once per take for the background blur (GPU, about 2 minutes per minute of video, stored in
   %LOCALAPPDATA%\Teleprompter\depth, outside OneDrive). Make graded video: <take>_graded.mp4 in the edit folder.
   The vignette is left out of the graded video on purpose: it goes on the final framed shot.
@@ -101,12 +104,13 @@ FILES
   Teleprompter.cs   the app          recorder.ps1  camera recording, face detection, camera controls
   whisper_follow.py voice follow (Whisper on the GPU)
   take_srt.py       subtitles for a take, worded like the script, timed to what was said
+  Edit Take.bat     first-pass edit: punch-in cuts, the look, 16:9 + 9:16 (see FIRST-PASS EDIT)
   edit_take.py      Blender edit of a take: automatic cut with 1 s lead-in and hold, -14 LUFS, crop,
                     optional burned-in captions (--burn) and voice cleanup (--clean)
   voice_clean.py    EQ, "air" and room tone for band-limited mics
   Look.cs           the Look window (G)       grade_take.py  the look in Blender (also --serve for the window)
   depth_take.py     depth per frame for the background blur (Depth Anything V2 Small, Apache-2.0)
-  looks\            saved looks (webcam_warm.json is the one in use)
+  looks\            named looks (evening.json, office.json); _active.txt names the one Edit Take uses
   Tune Look.bat, tune_ui.py   the same sliders inside Blender's own window (fallback)
   fonts\            Geist Bold (SIL Open Font License)
   settings.json     your position, size, font and choices (local, not in git; delete it to start fresh)
@@ -126,6 +130,22 @@ EDITING A TAKE (run from this folder)
   It stops Windows parking a background Blender on the slow cores. Make Podcast.bat already uses it.
   <tts>\.venv\Scripts\python.exe take_srt.py --wav take.wav --script script.txt --out take.srt --start 4.54 --end 82.22
      (give take_srt the same start and end as the edit; set HF_HOME=<tts>\hf-cache)
+
+
+FIRST-PASS EDIT (Edit Take.bat)
+  Drag a take (or several) onto Edit Take.bat. In the "edit" folder beside the takes folder you get:
+    <take>_16x9.mp4 + <take>_16x9.srt   YouTube (upload the .srt as subtitles)
+    <take>_9x16.mp4                     Shorts, Reels, TikTok (captions burned in, above the app's buttons)
+    <take>_edit.json                    the shot list (hand-editable), plus a .blend for each shape
+  What it does: finds your face every half second, times the script's words (Whisper), trims to 1 s before the
+  first word and 1 s after the last, applies the look picked in the Look window (G), then cuts
+  between wide, medium and close framings ("punch-ins") where sentences start, 5-12 s a shot, ending wide.
+  A 2-minute take takes about 10 minutes, mostly the look. Later runs reuse the face, words and graded take.
+  Another look for one run: make_edit.py <take.mp4> --look evening
+  A stumble: make_edit.py <take.mp4> --cut 45.6-51.1 (take seconds; the shot changes size at the cut).
+  Change shots: edit sizes or times in <take>_edit.json, then run Edit Take.bat again.
+  Files: make_edit.py (runs it all), plan_edit.py (shot list), prep_take.py (frames + audio),
+  track_face.ps1 (Windows face detector), take_srt.py --words-out, edit_take.py --plan --shape --picture.
 
 
 PODCAST (audio only)

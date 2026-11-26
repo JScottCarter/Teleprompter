@@ -1,6 +1,6 @@
 r"""Grade a teleprompter take like Lightroom's Develop panel, in Blender's video editor.
 
-blender.exe -b --factory-startup -P grade_take.py -- --take take.mp4 [--look looks\webcam_warm.json]
+blender.exe -b --factory-startup -P grade_take.py -- --take take.mp4 [--look looks\office.json] (default: the look in looks\_active.txt)
     [--out <folder>] [--still 40,80] [--compare] [--no-render] [--look-from <grade.blend>]
 
 The take goes on a video strip with a Compositor modifier running the node group "Look". The group's inputs are
@@ -14,12 +14,20 @@ Writes <take>_graded.mp4 (picture graded, sound copied untouched) and <take>_gra
 import bpy, os, sys, json, argparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def active_look():
+    """looks\\_active.txt names the look in use (the Look window sets it); default evening"""
+    d = os.path.join(HERE, "looks")
+    try: name = open(os.path.join(d, "_active.txt"), encoding="utf-8").read().strip() or "evening"
+    except OSError: name = "evening"
+    return os.path.join(d, (name if name.endswith(".json") else name + ".json"))
 argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 ap = argparse.ArgumentParser()
 ap.add_argument("--take", help="the take (.mp4)")
 ap.add_argument("--image", help="a camera snapshot instead of a take (the Look window's \"Camera now\")")
 ap.add_argument("--depth-image", help="depth for --image (depth_take.py --image); without it the blur waits")
-ap.add_argument("--look", default=os.path.join(HERE, "looks", "webcam_warm.json"))
+ap.add_argument("--look", default=active_look())
 ap.add_argument("--look-from", help="a grade .blend whose sliders become the look file (written to --look)")
 ap.add_argument("--out")
 ap.add_argument("--still", default="", help="seconds, comma separated")

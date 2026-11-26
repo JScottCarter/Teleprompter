@@ -5,6 +5,10 @@ blender.exe -b --factory-startup -P edit_take.py -- --take <take.mp4> --start 3.
 --crop keeps a 16:9 window of the take (x, y, width in take pixels) and enlarges it to full frame. Talking head:
   find the face box (recorder.ps1 "face <jpg>"), top a little above the hair, bottom just below the shoulders.
 
+--plan <take>_edit.json (plan_edit.py): punch-in cuts. Each shot gets its own framing from its face box, sized for
+  --shape 16x9 (1920x1080) or 9x16 (1080x1920); start, end, cuts and subtitles come from the plan.
+  --picture <take>_graded.mp4 uses the graded picture (grade_take.py) with the take's own sound.
+
 - Trims the take to [start, end] (seconds in the take).
 - Audio: decoded, short fades at the cuts, loudness to --lufs (BS.1770) and a -1.5 dB
   peak limiter, so it matches the series' videos.
@@ -120,7 +124,11 @@ ap.add_argument("--hold", type=float, default=1.0, help="still second after the 
 ap.add_argument("--out")
 ap.add_argument("--name")
 ap.add_argument("--lufs", type=float, default=-14.0)
-ap.add_argument("--gamma", type=float, default=1.15)
+ap.add_argument("--gamma", type=float, help="mid-tone lift; default 1.15, or 1.0 with --picture (already graded)")
+ap.add_argument("--plan", help="<take>_edit.json from plan_edit.py: shots, trim, cuts, subtitles")
+ap.add_argument("--shape", default="16x9", choices=["16x9", "9x16"])
+ap.add_argument("--vignette", help="amount,feather like the Look sliders (-50,50): darkens the corners of the final frame")
+ap.add_argument("--picture", help="the picture to cut (e.g. the graded take); the sound still comes from --take")
 ap.add_argument("--fade", type=float, default=0.08, help="audio fade at each cut, seconds")
 ap.add_argument("--cut", help="stretches to remove, in take seconds: 45.6-51.1[,70.2-71.0] (jump cuts, short audio fades)")
 ap.add_argument("--crop", help="x,y,w in take pixels: the 16:9 window to keep (height = w*9/16), enlarged to full frame")
@@ -131,8 +139,17 @@ ap.add_argument("--still", type=float, action="append", default=[])
 ap.add_argument("--no-render", action="store_true")
 a = ap.parse_args(argv)
 
+import json
+plan = json.load(open(a.plan, encoding="utf-8")) if a.plan else None
+if plan:
+    if a.start is None: a.start = plan["start"]
+    if a.end is None: a.end = plan["end"]
+    if a.cut is None and plan.get("cuts"): a.cut = ",".join("%.3f-%.3f" % tuple(c) for c in plan["cuts"])
+    if a.srt is None and plan.get("srt") and os.path.exists(plan["srt"]): a.srt = plan["srt"]
+if a.gamma is None: a.gamma = 1.0 if a.picture else 1.15
+
 take = os.path.abspath(a.take)
-name = a.name or os.path.splitext(os.path.basename(take))[0] + "_edit"
+name = a.name or os.path.splitext(os.path.basename(take))[0] + ("_" + a.shape if plan else "_edit")
 out_dir = os.path.abspath(a.out or os.path.join(os.path.dirname(os.path.dirname(take)), "edit"))
 build = os.path.join(out_dir, "_build")
 os.makedirs(build, exist_ok=True)
@@ -212,25 +229,89 @@ sc = bpy.context.scene
 clip = bpy.data.movieclips.load(take)
 fps = int(round(clip.fps))
 sc.render.fps, sc.render.fps_base = fps, 1
-sc.render.resolution_x, sc.render.resolution_y = clip.size[0], clip.size[1]
+TW, TH = clip.size
+if plan:
+    OW, OH = (1920, 1080) if a.shape == "16x9" else (1080, 1920)
+else:
+    OW, OH = TW, TH
+sc.render.resolution_x, sc.render.resolution_y = OW, OH
 sc.render.resolution_percentage = 100
 bpy.data.movieclips.remove(clip)
+src = os.path.abspath(a.picture) if a.picture else take
+
+
+# framing for punch-in cuts: face height as a share of the frame height, per size and shape
+SIZES = {"16x9": {"wide": 0.20, "medium": 0.27, "close": 0.34, "max": 2.2, "eye": 0.40},
+         "9x16": {"wide": 0.14, "medium": 0.18, "close": 0.23, "max": 3.0, "eye": 0.36}}
+
+
+def framing(face, size):
+    """(scale, centre x, centre y in take pixels) for a shot: the face at the size's height, its centre a little
+    above the middle, the window kept inside the real picture (no black bars), each size clearly tighter than wide"""
+    S = SIZES[a.shape]; px0, py0, px1, py1 = plan.get("picture", [0, 0, TW, TH])
+    fx, fy, fh = face
+    s_min = max(OW / (px1 - px0), OH / (py1 - py0))
+    raw = lambda z: OH / (fh / S[z])
+    s_w = min(S["max"], max(s_min, raw("wide")))
+    s = {"wide": s_w, "medium": max(raw("medium"), s_w * 1.15), "close": max(raw("close"), s_w * 1.35)}[size]
+    s = min(S["max"], max(s_min, s))
+    cw, ch = OW / s, OH / s
+    cx = min(max(fx, px0 + cw / 2), px1 - cw / 2)
+    cy = min(max(fy - S["eye"] * ch + ch / 2, py0 + ch / 2), py1 - ch / 2)
+    return s, cx, cy
+
+
+# the pieces of picture: each kept piece, split again wherever a shot changes
+parts = []
+for k0, k1 in keep:
+    if not plan:
+        parts.append((k0, k1, None)); continue
+    n0 = len(parts)
+    for sh in plan["shots"]:
+        p0, p1 = max(k0, snap(sh["t0"])), min(k1, snap(sh["t1"]))
+        if p1 - p0 > 0.5 / fps: parts.append((p0, p1, sh))
+    if sum(p1 - p0 for p0, p1, sh in parts[n0:]) < (k1 - k0) - 1.5 / fps:
+        print("EDIT warning: shots do not cover %.2f-%.2f (check the plan)" % (k0, k1))
 sed = sc.sequence_editor_create()
 strips, cursor = [], 1
-for k0, k1 in keep:                                   # one strip per kept piece, butted together (jump cuts)
+for k0, k1, sh in parts:                               # one strip per piece, butted together (jump cuts, punch-ins)
     f0, f1 = int(round(k0 * fps)), int(round(k1 * fps))
-    st = sed.strips.new_movie("take%02d" % len(strips), take, channel=2, frame_start=cursor - f0)
+    st = sed.strips.new_movie("take%02d" % len(strips), src, channel=2, frame_start=cursor - f0)
     st.frame_offset_start = f0
     st.frame_offset_end = max(0, st.frame_duration - f1)
+    if sh:
+        s_, cx, cy = framing(sh["face"], sh["size"])
+        st.transform.scale_x = st.transform.scale_y = s_
+        st.transform.offset_x = -(cx - TW / 2) * s_
+        st.transform.offset_y = (cy - TH / 2) * s_                 # Blender's y points up
+        print("EDIT shot %6.2f-%6.2f %-6s x%.2f" % (k0, k1, sh["size"], s_))
     strips.append(st); cursor += f1 - f0
 total_frames = cursor - 1
+if a.vignette:
+    # the look's vignette on the framed picture (the graded take has none: its corners are not the shot's corners).
+    # Same shape as grade_take's: an ellipse touching the frame's edges, softened by the feather, multiplied in.
+    amt, feather = [float(v) for v in a.vignette.split(",")]
+    yy, xx = np.mgrid[0:OH, 0:OW]
+    r = np.sqrt(((xx + 0.5) / OW - 0.5) ** 2 + ((yy + 0.5) / OH - 0.5) ** 2) / (0.5 * 1.1)
+    f = (feather * 4 + 20) / 960.0
+    e = np.clip((r - (1 - f)) / (2 * f), 0, 1); e = e * e * (3 - 2 * e)
+    gain = np.clip(1 + e * amt * 0.006, 0, 2).astype(np.float32)
+    img = bpy.data.images.new("vignette", OW, OH, alpha=False)
+    px = np.ones((OH, OW, 4), np.float32); px[..., 0] = px[..., 1] = px[..., 2] = gain[::-1]
+    img.pixels.foreach_set(px.ravel())
+    vpath = os.path.join(build, "vignette_%dx%d.png" % (OW, OH))
+    img.filepath_raw = vpath; img.file_format = "PNG"; img.save()
+    vs = sed.strips.new_image("vignette", vpath, channel=3, frame_start=1)
+    vs.frame_final_duration = total_frames
+    vs.blend_type = "MULTIPLY"
+    print("EDIT vignette %g, feather %g" % (amt, feather))
 for mv in strips:
   if abs(a.gamma - 1.0) > 1e-3:
     mod = mv.modifiers.new("brighten", "COLOR_BALANCE")
     cb = mod.color_balance
     cb.correction_method = "LIFT_GAMMA_GAIN"
     cb.gamma = (a.gamma, a.gamma, a.gamma)
-  if a.crop:
+  if a.crop and not plan:
     # keep a 16:9 window of the take and enlarge it to the full frame (talking-head framing)
     cx0, cy0, cw = [float(v) for v in a.crop.split(",")]
     W, H = sc.render.resolution_x, sc.render.resolution_y
@@ -239,31 +320,57 @@ for mv in strips:
     mv.transform.scale_x = mv.transform.scale_y = s
     mv.transform.offset_x = -((cx0 + cw / 2) - W / 2) * s
     mv.transform.offset_y = ((cy0 + ch / 2) - H / 2) * s          # Blender's y points up
-if a.crop: print("EDIT crop %d,%d %dx%d -> x%.2f" % (cx0, cy0, cw, ch, s))
+if a.crop and not plan: print("EDIT crop %d,%d %dx%d -> x%.2f" % (cx0, cy0, cw, ch, s))
+import re
+
+
+def edit_time(t):
+    """SRT time (seconds after --start) -> time in the cut, None inside a removed stretch"""
+    tt, gone = t + a.start, 0.0
+    for (p0, p1), (n0, n1) in zip(keep, keep[1:]):
+        if tt >= n0: gone += n0 - p1
+        elif tt > p1: return None
+    return tt - a.start - gone
+
+
+def srt_cues(path):
+    """the subtitles moved through the jump cuts: [(t0, t1, [lines])] in edit seconds"""
+    def secs(t):
+        h, m, s_ = t.replace(",", ".").split(":"); return int(h) * 3600 + int(m) * 60 + float(s_)
+    cues = []
+    for b in re.split(r"\n\s*\n", open(path, encoding="utf-8").read().strip()):
+        lines = b.strip().splitlines()
+        if len(lines) < 3: continue
+        s0, s1 = [secs(v.strip()) for v in lines[1].split("-->")]
+        t0 = edit_time(s0)
+        if t0 is None: continue
+        # a cue never runs past the jump cut after it (the rest of it was cut out)
+        piece_end = next((edit_time(p1 - a.start) for p0, p1 in keep if p0 - a.start - 1e-3 <= s0 <= p1 - a.start), None)
+        t1 = edit_time(s1)
+        t1 = min(v for v in (t1, piece_end) if v is not None) if (t1, piece_end) != (None, None) else t0 + 1.0
+        cues.append((t0, t1, [l.strip() for l in lines[2:]]))
+    return cues
+
+
 if a.burn and a.srt:
     # captions drawn into the picture: white text on a soft dark box, bottom centre, one SRT cue at a time
-    import re
     fpath = os.path.join(HERE, "fonts", "Geist-Bold.ttf")
     capfont = bpy.data.fonts.load(fpath, check_existing=True) if os.path.exists(fpath) else None
     if capfont: capfont.pack()
-    def secs(t):
-        h, m, s = t.replace(",", ".").split(":"); return int(h) * 3600 + int(m) * 60 + float(s)
-    blocks = re.split(r"\n\s*\n", open(a.srt, encoding="utf-8").read().strip())
-    H = sc.render.resolution_y
-    for k, b in enumerate(blocks):
-        lines = b.strip().splitlines()
-        if len(lines) < 3: continue
-        t0, t1 = [secs(v.strip()) for v in lines[1].split("-->")]
+    blocks = srt_cues(a.srt)
+    H, W = sc.render.resolution_y, sc.render.resolution_x
+    vertical = H > W
+    for k, (t0, t1, lines) in enumerate(blocks):
         f0, f1 = 1 + int(round(t0 * fps)), 1 + int(round(t1 * fps))
         c = sed.strips.new_effect("cap%03d" % k, "TEXT", channel=4, frame_start=f0, length=max(4, f1 - f0))
-        c.text = "\n".join(l.strip() for l in lines[2:])
+        c.text = "\n".join(lines)
         if capfont: c.font = capfont
-        c.font_size = int(round(H * 0.044)); c.color = (1, 1, 1, 1)
+        c.font_size = int(round(W * 0.052 if vertical else H * 0.044)); c.color = (1, 1, 1, 1)
         c.use_box, c.box_color, c.box_margin = True, (0.03, 0.04, 0.05, 0.62), 0.012
         if hasattr(c, "box_roundness"): c.box_roundness = 0.5
         c.use_shadow, c.shadow_color, c.shadow_blur, c.shadow_offset = True, (0, 0, 0, 0.5), 0.5, 0.01
-        c.wrap_width = 0.9
-        c.location = (0.5, 0.07)
+        c.wrap_width = 0.86 if vertical else 0.9
+        c.location = (0.5, 0.24 if vertical else 0.07)            # vertical: above the app's buttons and title
         c.anchor_x, c.anchor_y = "CENTER", "BOTTOM"; c.alignment_x = "CENTER"
     print("EDIT burned in %d caption cues" % len(blocks))
 snd = sed.strips.new_sound("voice", voice, channel=1, frame_start=1)
@@ -291,7 +398,7 @@ for t in a.still:
     sc.frame_set(1 + int(round(t * fps)))
     r.image_settings.media_type = "IMAGE"
     r.image_settings.file_format = "JPEG"
-    r.filepath = os.path.join(build, "still_%05.1f.jpg" % t)
+    r.filepath = os.path.join(build, name + "_still_%05.1f.jpg" % t)
     bpy.ops.render.render(write_still=True)
 r.image_settings.media_type = "VIDEO"
 r.image_settings.file_format = "FFMPEG"
@@ -300,7 +407,11 @@ ff.audio_codec, ff.audio_bitrate, ff.audio_channels, ff.audio_mixrate = "AAC", 1
 r.filepath = mp4
 
 if a.srt and not a.burn:          # burned-in captions: no sidecar .srt, or players show them twice
-    shutil.copyfile(a.srt, os.path.join(out_dir, name + ".srt"))
+    def ts(v):
+        v = max(0.0, v); return "%02d:%02d:%06.3f" % (v // 3600, v % 3600 // 60, v % 60)
+    with open(os.path.join(out_dir, name + ".srt"), "w", encoding="utf-8") as f:
+        for n, (t0, t1, lines) in enumerate(srt_cues(a.srt)):
+            f.write("%d\n%s --> %s\n%s\n\n" % (n + 1, ts(t0).replace(".", ","), ts(t1).replace(".", ","), "\n".join(lines)))
 if not a.no_render:
     bpy.ops.render.render(animation=True)
     print("EDIT wrote", mp4, "%.0f MB" % (os.path.getsize(mp4) / 1e6))

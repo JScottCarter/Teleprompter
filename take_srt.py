@@ -19,6 +19,11 @@ ap.add_argument("--start", type=float, default=0.0)
 ap.add_argument("--end", type=float, default=0.0)
 ap.add_argument("--fix", action="append", default=[])
 ap.add_argument("--max-chars", type=int, default=42)
+ap.add_argument("--words-out", help="also write every script word with its take time (JSON) for plan_edit.py")
+ap.add_argument("--auto-trim", action="store_true",
+                help="start --lead before the first word and end --hold after the last (prints TRIM <start> <end>)")
+ap.add_argument("--lead", type=float, default=1.0)
+ap.add_argument("--hold", type=float, default=1.0)
 a = ap.parse_args()
 
 text = open(a.script, encoding="utf-8").read()
@@ -99,12 +104,23 @@ for k in range(len(words)):
         prev = next((times[j][1] for j in range(k - 1, -1, -1) if times[j]), 0.0)
         nxt = next((times[j][0] for j in range(k + 1, len(words)) if times[j]), prev + 0.3)
         times[k] = [prev, max(prev + 0.05, nxt)]
+if times[0][1] - times[0][0] > 1.0:            # first word stretched back over the countdown: find where it starts
+    times[0][0] = onset_after(times[0][1] - 1.0)
 if a.start or times[0][0] < 0.5:
     times[0][0] = max(times[0][0], onset_after(max(a.start, 0.0)))
     times[0][1] = max(times[0][1], times[0][0] + 0.1)
 for k in range(1, len(times)):                 # keep monotonic
     times[k][0] = max(times[k][0], times[k - 1][0])
     times[k][1] = max(times[k][1], times[k][0] + 0.05)
+if a.auto_trim:
+    a.start = round(max(0.0, times[0][0] - a.lead), 2)
+    a.end = round(min(len(x) / sr, times[-1][1] + a.hold), 2)
+    print("TRIM %.2f %.2f" % (a.start, a.end))
+if a.words_out:
+    import json
+    json.dump({"start": a.start, "end": a.end,
+               "words": [{"w": wd, "t0": round(t[0], 3), "t1": round(t[1], 3)} for wd, t in zip(words, times)]},
+              open(a.words_out, "w", encoding="utf-8"))
 
 # cues: break at sentence ends, then commas, keeping each cue to 2 lines of max-chars and <= 6 s
 WEAK = {"a", "an", "the", "our", "my", "his", "her", "their", "to", "of", "in", "on", "with", "and", "or", "but",
