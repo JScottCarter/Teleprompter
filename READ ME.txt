@@ -72,6 +72,19 @@ OTHER KEYS
   P  camera framing preview (only between takes)  R  recording on/off       F11  click-through
   Right-click (or the menu button) for camera, mic, countdown length, length warning, background.
 
+LOOK (G, between takes): grade a take like Lightroom
+  Opens on the newest take. Sliders: White balance, Tone (Exposure, Contrast, Highlights, Shadows, Whites, Blacks),
+  Presence (Clarity, Vibrance, Saturation), Detail (Sharpening, Noise Reduction), Effects (Vignette) and Aperture
+  (Background Blur, Focus Depth, Focus Falloff). The picture is drawn by Blender running in the background, so it
+  is exactly what the final video will look like (about 1 s per change, 15 s to start).
+  Drag the time bar to check other moments. Before (or the \ key) shows the take without the look.
+  Double-click a slider to reset it. Save look writes looks\webcam_warm.json (old ones go to looks\_backups);
+  every edit uses it.
+  Find depth: needed once per take for the background blur (GPU, about 2 minutes per minute of video, stored in
+  %LOCALAPPDATA%\Teleprompter\depth, outside OneDrive). Make graded video: <take>_graded.mp4 in the edit folder.
+  The vignette is left out of the graded video on purpose: it goes on the final framed shot.
+  Needs Blender (..\Blender\blender-5.2.3, or TELEPROMPTER_BLENDER) and the tts environment for depth.
+
 SCRIPTS
   Plain text. Each line is a paragraph. ElevenLabs tags like [warmly] are hidden.
   Delivery notes: {slight smile} shows as a small orange note before the next words; // shows a pause mark.
@@ -91,6 +104,10 @@ FILES
   edit_take.py      Blender edit of a take: automatic cut with 1 s lead-in and hold, -14 LUFS, crop,
                     optional burned-in captions (--burn) and voice cleanup (--clean)
   voice_clean.py    EQ, "air" and room tone for band-limited mics
+  Look.cs           the Look window (G)       grade_take.py  the look in Blender (also --serve for the window)
+  depth_take.py     depth per frame for the background blur (Depth Anything V2 Small, Apache-2.0)
+  looks\            saved looks (webcam_warm.json is the one in use)
+  Tune Look.bat, tune_ui.py   the same sliders inside Blender's own window (fallback)
   fonts\            Geist Bold (SIL Open Font License)
   settings.json     your position, size, font and choices (local, not in git; delete it to start fresh)
   error.log         only appears if something goes wrong

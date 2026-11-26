@@ -54,7 +54,7 @@ namespace Prompter
         public bool BlackoutTakes = true;     // black it out during takes and light checks: a bright monitor lights you from below and reflects in glass behind you
         public bool BlackoutAll = false;      // ...and every other screen too
         public bool ScreenLight = false;      // light your face with the screen behind the strip (set by Auto light)
-        public double[] PanelLevels = new double[9];
+        public double[] PanelLevels = new double[27];
         public string PanelTint = "#FFFFFF";
         public string[] PanelColors = new string[0];   // per-area tint chosen by the lighting style
         public string LightStyle = "cinematic";
@@ -62,6 +62,9 @@ namespace Prompter
         public double[] MapBase = new double[0];        // Auto light measurements, kept so styles can be switched
         public double[] MapD = new double[0];
         public bool[] MapUsable = new bool[0];
+        public string MapWhere = "";          // camera + screens the scan was made with; a different setup scans again
+        public double[] MapGlare = new double[0];   // lens glare each strip adds at full brightness
+        public double MapGlareLimit = 0;
         public string CamExposure = "auto";   // locked by Auto light so the picture does not drift during a take
         public string CamWhiteBalance = "auto";
 
@@ -458,20 +461,21 @@ namespace Prompter
     public class LightStyle
     {
         public string Id, Name, About;
-        public double KeyFill, TopBottom, FaceRoom, SkinRB;   // targets: key/fill side, top/bottom, face vs room, skin red/blue
+        public double KeyFill, TopBottom, FaceRoom, SkinRB;   // targets: key/fill side, top/bottom, face vs room (a minimum), skin red/blue
+        public double FrontShare;                              // at least this share of the light on the face comes from the screen
         public string KeyTint, FillTint;
         public static readonly LightStyle[] All =
         {
             new LightStyle { Id = "cinematic", Name = "Cinematic", About = "warm key from one side, soft cool fill, about 2.5:1 (portrait / YouTube look)",
-                KeyFill = 2.5, TopBottom = 1.2, FaceRoom = 1.9, SkinRB = 1.7, KeyTint = "#FFE4C8", FillTint = "#D2E2FF" },
+                KeyFill = 2.5, TopBottom = 1.2, FaceRoom = 1.9, SkinRB = 1.7, FrontShare = 0.35, KeyTint = "#FFE4C8", FillTint = "#D2E2FF" },
             new LightStyle { Id = "natural", Name = "Natural", About = "soft window-like light, 1.5:1, true colour",
-                KeyFill = 1.5, TopBottom = 1.12, FaceRoom = 1.75, SkinRB = 1.55, KeyTint = "#FFF1E4", FillTint = "#F2F5FF" },
+                KeyFill = 1.5, TopBottom = 1.12, FaceRoom = 1.75, SkinRB = 1.55, FrontShare = 0.45, KeyTint = "#FFF1E4", FillTint = "#F2F5FF" },
             new LightStyle { Id = "dramatic", Name = "Dramatic", About = "strong side light, about 4:1, deep shadow side",
-                KeyFill = 4.0, TopBottom = 1.2, FaceRoom = 1.9, SkinRB = 1.7, KeyTint = "#FFDDBE", FillTint = "#C8DAFF" },
+                KeyFill = 4.0, TopBottom = 1.2, FaceRoom = 1.9, SkinRB = 1.7, FrontShare = 0.25, KeyTint = "#FFDDBE", FillTint = "#C8DAFF" },
             new LightStyle { Id = "beauty", Name = "Beauty", About = "even left/right, light from above, flattering and bright",
-                KeyFill = 1.0, TopBottom = 1.3, FaceRoom = 1.85, SkinRB = 1.6, KeyTint = "#FFF0E2", FillTint = "#FFF0E2" },
+                KeyFill = 1.0, TopBottom = 1.3, FaceRoom = 1.85, SkinRB = 1.6, FrontShare = 0.5, KeyTint = "#FFF0E2", FillTint = "#FFF0E2" },
             new LightStyle { Id = "even", Name = "Even", About = "flat front light (the first Auto light)",
-                KeyFill = 1.0, TopBottom = 1.0, FaceRoom = 1.7, SkinRB = 1.55, KeyTint = "#FFFFFF", FillTint = "#FFFFFF" },
+                KeyFill = 1.0, TopBottom = 1.0, FaceRoom = 1.7, SkinRB = 1.55, FrontShare = 0.6, KeyTint = "#FFFFFF", FillTint = "#FFFFFF" },
         };
         public static LightStyle Get(string id) { return All.FirstOrDefault(s => s.Id == id) ?? All[0]; }
     }
@@ -493,14 +497,19 @@ namespace Prompter
             return z;
         }
 
-        public static double Cost(double[] z, LightStyle st, int keyZone, double[] lv)
+        public static double Cost(double[] z, LightStyle st, int keyZone, double[] lv, double baseFace)
         {
             double key = Math.Max(0.01, z[keyZone]), fill = Math.Max(0.01, z[1 - keyZone]);
             double fr = (z[0] + z[1]) / 2, tb = Math.Max(0.01, z[2]) / Math.Max(0.01, z[3]);
-            // Priorities: 1. a well-lit face (under-lit costs three times more than over-lit), 2. the style's
-            // key:fill shape, never flatter than about 1.15:1 for a shaped style, 3. top:bottom.
+            // Priorities: 1. a face at least FaceRoom times the room. A brighter face is never a fault: in a dark room
+            // a lamp already lights the face several times the room, and more front light only lets the camera's
+            // automatic exposure lower its gain (cleaner picture, darker background). 2. the screen really is a front
+            // light: at least FrontShare of the face's light comes from it. 3. the style's key:fill shape, never flatter
+            // than about 1.15:1 for a shaped style. 4. top:bottom.
             double ex = Math.Log(Math.Max(0.01, fr) / st.FaceRoom);
-            double c = (ex < 0 ? 12 : 4) * Sq(ex);
+            double c = ex < 0 ? 12 * Sq(ex) : 0;
+            double share = (fr - baseFace) / Math.Max(0.01, fr);
+            if (share < st.FrontShare) c += 10 * Sq(st.FrontShare - share);
             double r = key / fill;
             c += 2 * Sq(Math.Log(r / st.KeyFill));
             if (st.KeyFill > 1.3 && r < 1.15) c += 6 * Sq(Math.Log(r / 1.15));
@@ -511,6 +520,13 @@ namespace Prompter
         static double Sq(double x) { return x * x; }
 
         public static double[] Plan(double[] baseZ, double[] d, bool[] usable, LightStyle st, int keyZone, out string[] tints)
+        {
+            return Plan(baseZ, d, usable, st, keyZone, out tints, null, 0);
+        }
+
+        // glare: lens glare each area adds at full brightness; the plan keeps their sum under glareBudget (glare adds up:
+        // strips that are each fine alone can flare the glasses together)
+        public static double[] Plan(double[] baseZ, double[] d, bool[] usable, LightStyle st, int keyZone, out string[] tints, double[] glare, double glareBudget)
         {
             int n = usable.Length;
             tints = new string[n];
@@ -530,7 +546,17 @@ namespace Prompter
             foreach (var s0 in starts)
             {
                 var lv = (double[])s0.Clone();
-                Func<double> eval = () => Cost(Predict(baseZ, d, lv.Select((v, i) => v * f[i]).ToArray()), st, keyZone, lv);
+                double baseFace = (baseZ[0] + baseZ[1]) / 2;
+                Func<double> eval = () =>
+                {
+                    double cst = Cost(Predict(baseZ, d, lv.Select((v, i) => v * f[i]).ToArray()), st, keyZone, lv, baseFace);
+                    if (glare != null && glare.Length == n && glareBudget > 0)
+                    {
+                        double g = 0; for (int i = 0; i < n; i++) g += lv[i] * glare[i];
+                        if (g > glareBudget * 0.8) cst += 20 * Sq((g - glareBudget * 0.8) / glareBudget);
+                    }
+                    return cst;
+                };
                 double c = eval();
                 for (int pass = 0; pass < 40; pass++)
                 {
@@ -566,7 +592,7 @@ namespace Prompter
     {
         public double FaceY, FaceR, FaceG, FaceB;   // skin area of the face box, 0..255
         public double[] Zone = new double[4];         // skin luminance: image-left half, image-right half, top half, bottom half
-        public int Glare;                           // near-white pixels in the eye band (glasses reflections)
+        public int Glare;                           // eye-band pixels clearly brighter than the skin (glasses reflections)
         public double[] Cells;                      // 32 x 18 luminance grid of the whole frame
         public int W, H;
     }
@@ -589,6 +615,9 @@ namespace Prompter
             int ey0 = face.Y + face.Height / 5, ey1 = face.Y + face.Height * 3 / 5;   // eye / glasses band
             double sr = 0, sg = 0, sb = 0; long ns = 0;
             var zs = new double[4]; var zn = new int[4]; int zmx = (sx0 + sx1) / 2, zmy = (sy0 + sy1) / 2;
+            var eye = new List<double>(); var cheek = new List<double>();
+            int cy0 = face.Y + face.Height * 3 / 5, cy1 = face.Y + face.Height * 4 / 5;               // cheek band, under the glasses
+            int lx0 = face.X + face.Width / 8, lx1 = face.X + face.Width * 7 / 8;                      // the lenses, not the ears
             for (int y = 0; y < H; y += 2)
                 for (int x = 0; x < W; x += 2)
                 {
@@ -601,11 +630,18 @@ namespace Prompter
                         int zh = x < zmx ? 0 : 1, zv = y < zmy ? 2 : 3;
                         zs[zh] += lum; zn[zh]++; zs[zv] += lum; zn[zv]++;
                     }
-                    if (x >= face.X && x < face.X + face.Width && y >= ey0 && y < ey1 && lum >= 245) m.Glare++;
+                    if (x >= lx0 && x < lx1 && y >= ey0 && y < ey1) eye.Add(lum);
+                    if (x >= sx0 && x < sx1 && y >= cy0 && y < cy1) cheek.Add(lum);
                 }
             for (int i = 0; i < m.Cells.Length; i++) m.Cells[i] /= Math.Max(1, cn[i]);
             for (int z = 0; z < 4; z++) m.Zone[z] = zs[z] / Math.Max(1, zn[z]);
             if (ns > 0) { m.FaceR = sr / ns; m.FaceG = sg / ns; m.FaceB = sb / ns; m.FaceY = 0.299 * m.FaceR + 0.587 * m.FaceG + 0.114 * m.FaceB; }
+            // A lens reflection is brighter than the brightest cheek skin (the cheeks get the same light as the skin
+            // around the lenses); eyes, brows and frames are darker. Pure white alone missed reflections the camera's
+            // automatic exposure keeps below white, and the average skin was too low a bar on the lamp-lit side.
+            double th = 250;
+            if (cheek.Count > 20) { cheek.Sort(); th = Math.Min(250, cheek[(int)(cheek.Count * 0.95)] * 1.05); }
+            foreach (var v in eye) if (v >= th) m.Glare++;
             return m;
         }
 
@@ -1300,6 +1336,7 @@ namespace Prompter
             m.Items.Add(item("Click-through", "F11", ToggleClickThrough));
             m.Items.Add(new Separator());
             m.Items.Add(item("Open takes folder", "T", OpenTakesFolder));
+            m.Items.Add(item("Look: grade a take like Lightroom...", "G", OpenLook));
             m.Items.Add(item("Keys", "F1", ToggleHelp));
             m.Items.Add(item("Quit", "Ctrl+Q", Close));
             m.Opened += (s, e) => { recItem.IsChecked = cfg.Record; };
@@ -2109,6 +2146,64 @@ namespace Prompter
             catch { }
         }
 
+        // ---------------------------------------------------------- the Look window (Look.cs)
+        LookWindow lookWin;
+        bool lookLive;                   // Live snapshots skip the light box (it would flash the screen every 2 s)
+        void OpenLook()
+        {
+            if (state != State.Idle) { Toast("Stop the take first"); return; }
+            if (lookWin != null) { lookWin.Activate(); return; }
+            string blender = FindBlender();
+            if (blender == null) { Toast("Blender not found: set TELEPROMPTER_BLENDER"); return; }
+            string tts = FindTts();
+            string py = tts == null ? "" : System.IO.Path.Combine(tts, ".venv", "Scripts", "python.exe");
+            // the Look window's "Camera now": a snapshot through the same camera the takes use
+            Action<string, Action<string>> snap = (jpg, done) =>
+            {
+                if (state != State.Idle) { done("err a take is running"); return; }
+                // with the light box (or takes' blackout) on, the screen looks different during a take: show it that way
+                // for the snapshot, so the Look is set on the light the takes will really have
+                bool asTake = (cfg.ScreenLight || cfg.BlackoutTakes) && !lookLive;
+                Action shoot = () =>
+                {
+                    if (!asTake) { rec.Send("snap " + jpg, done); return; }
+                    lookSnap = true; ApplyBlackout();
+                    var settle = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.6) };   // auto exposure catches up
+                    settle.Tick += (s2, e2) =>
+                    {
+                        settle.Stop();
+                        rec.Send("snap " + jpg, r => { lookSnap = false; ApplyBlackout(); done(r); });
+                    };
+                    settle.Start();
+                };
+                if (rec.InitCamera == CamKey()) shoot();
+                else EnsureCamera(() =>
+                {   // a freshly opened camera needs a moment for its automatic exposure
+                    var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
+                    t.Tick += (s, e) => { t.Stop(); shoot(); };
+                    t.Start();
+                }, err => done("err " + err));
+            };
+            lookWin = new LookWindow(appDir, TakesDir(), blender, py, tts == null ? "" : System.IO.Path.Combine(tts, "hf-cache"), snap);
+            lookWin.LiveChanged += on => { lookLive = on; };
+            lookWin.Closed += (s, e) => { lookWin = null; lookLive = false; };
+            lookWin.Show();
+        }
+
+        // Blender: TELEPROMPTER_BLENDER, or the portable copy in the Blender project beside this folder.
+        string FindBlender()
+        {
+            var cands = new List<string>();
+            string env = Environment.GetEnvironmentVariable("TELEPROMPTER_BLENDER");
+            if (!string.IsNullOrEmpty(env)) cands.Add(env);
+            cands.Add(System.IO.Path.Combine(appDir, "..", "Blender", "blender-5.2.3", "blender.exe"));
+            foreach (var c in cands)
+            {
+                try { string full = System.IO.Path.GetFullPath(c); if (File.Exists(full)) return full; } catch { }
+            }
+            return null;
+        }
+
         void OpenTakesFolder()
         {
             string dir = TakesDir(); Directory.CreateDirectory(dir);
@@ -2296,7 +2391,14 @@ namespace Prompter
         readonly List<Window> blackouts = new List<Window>();
         string blackoutScreen;
         bool blackoutOn;
-        bool BlackoutWanted() { return cfg.Blackout || (cfg.BlackoutTakes && (state != State.Idle || lightWin != null)); }
+        bool BlackoutWanted() { return cfg.Blackout || lookSnap || (cfg.BlackoutTakes && (state != State.Idle || lightWin != null)); }
+        bool lookSnap;                   // the Look window is taking a snapshot: show the screen exactly as during a take
+
+        // The setup a light scan belongs to: the camera and the screens (with the 4K monitor attached it is the office).
+        string Where()
+        {
+            return CamKey() + "|" + string.Join(";", System.Windows.Forms.Screen.AllScreens.Select(sc => sc.Bounds.Width + "x" + sc.Bounds.Height).OrderBy(x => x));
+        }
         void FollowBlackout() { if (blackouts.Count > 0 && !cfg.BlackoutAll && hwnd != IntPtr.Zero && MyScreen().DeviceName != blackoutScreen) ApplyBlackout(); }
         const int WS_EX_TRANSPARENT = 0x20, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x8000000, WS_EX_TOOLWINDOW = 0x80;
         static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
@@ -2336,7 +2438,9 @@ namespace Prompter
         }
 
         // ---------------------------------------------------------- screen light panel
-        const int PanelRows = 3, PanelCols = 3;
+        // 3 columns x 9 rows: each of the old 3 x 3 sections cut into three strips, top to bottom. Height on the screen
+        // decides whether a strip shows up in glasses, so thin strips let Auto light skip only the ones that reflect.
+        const int PanelRows = 9, PanelCols = 3, PanelN = PanelRows * PanelCols;
         Rectangle[] panelCells;
         double[] panelOverride;          // used while Auto light measures; otherwise the saved levels
         string[] panelColorsOverride;
@@ -2344,6 +2448,7 @@ namespace Prompter
         void ShowPanel(double[] levels)
         {
             if (panelCells == null) return;
+            if (levels != null && levels.Length != panelCells.Length) levels = null;   // a plan for the old 3 x 3 grid: dark until Auto light runs
             Color tint = Colors.White;
             try { tint = (Color)ColorConverter.ConvertFromString(cfg.PanelTint); } catch { }
             for (int i = 0; i < panelCells.Length; i++)
@@ -2384,7 +2489,7 @@ namespace Prompter
             var right = new DockPanel { Margin = new Thickness(14, 0, 0, 0) };
             var again = new Button { Content = "Check again", Padding = new Thickness(14, 5, 14, 5), Margin = new Thickness(0, 0, 10, 0) };
             var auto = new Button { Content = "Auto light", Padding = new Thickness(14, 5, 14, 5), Margin = new Thickness(0, 0, 10, 0),
-                ToolTip = "Scans the 9 screen areas (glare, reflections, which side of your face each one lights), then shapes the light in the chosen style. About 40 s." };
+                ToolTip = "Scans the 27 screen strips (glare, reflections, which side of your face each one lights), then shapes the light in the chosen style. About 1.5 minutes." };
             var apply = new Button { Content = "Apply style", Padding = new Thickness(14, 5, 14, 5),
                 ToolTip = "Uses the last scan and only reshapes the light for the chosen style. About 15 s." };
             var styleBox = new ComboBox { Width = 150, Margin = new Thickness(0, 0, 10, 0) };
@@ -2503,28 +2608,43 @@ namespace Prompter
             return res;
         }
 
-        static readonly string[] AreaNames = { "top left", "top middle", "top right", "middle left", "centre", "middle right", "bottom left", "bottom middle", "bottom right" };
+        static readonly string[] AreaNames = Enumerable.Range(0, PanelN).Select(i =>
+        {
+            int row = i / PanelCols, col = i % PanelCols;
+            return new[] { "top", "middle", "bottom" }[row / 3] + " " + (row % 3 + 1) + "/3 " + new[] { "left", "middle", "right" }[col];
+        }).ToArray();
 
-        // remeasure = true: scan the 9 screen areas first (about 25 s). false: reuse the saved scan and only apply the style.
+        // remeasure = true: scan the 27 screen strips first (about 1.5 min). false: reuse the saved scan and only apply the style.
         void AutoLight(TextBlock status, Action done, bool remeasure)
         {
             if (autoLightRunning || state != State.Idle) return;
-            if (!remeasure && cfg.MapD.Length != 36) remeasure = true;
+            if (!remeasure && (cfg.MapD.Length != PanelN * 4 || cfg.MapWhere != Where() || cfg.MapGlare.Length != PanelN)) remeasure = true;   // another place or grid: scan again
             autoLightRunning = true;
             string jpg = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_autolight.jpg");
             Action<string> say = msg => Dispatcher.BeginInvoke(new Action(() => status.Text = msg));
             Action<double[], string[]> panel = (lv, cols) => Dispatcher.Invoke(new Action(() => { panelOverride = lv; panelColorsOverride = cols; ShowPanel(lv); }));
-            var white = Enumerable.Repeat("#FFFFFF", 9).ToArray();
+            var white = Enumerable.Repeat("#FFFFFF", PanelN).ToArray();
             var style = LightStyle.Get(cfg.LightStyle);
             string keySide = cfg.KeySide;
             var log = new StringBuilder();
+            // The strip and these windows sit on the light panel's screen: they add their own light and cover strips.
+            // Hide them while Auto light measures and shapes the light, and bring them back when it is done.
+            var hidden = new List<Window>();
+            string panelScreen = MyScreen().DeviceName;
+            foreach (var w in new Window[] { this, lightWin, lookWin, preview })
+            {
+                if (w == null || !w.IsVisible) continue;
+                IntPtr wh = new WindowInteropHelper(w).Handle;
+                if (System.Windows.Forms.Screen.FromHandle(wh).DeviceName != panelScreen) continue;
+                w.Hide(); hidden.Add(w);
+            }
             new Thread(() =>
             {
                 string result = null;
                 try
                 {
                     say((remeasure ? "Auto light (" + style.Name + "): sit as you will for the take, look at the camera and hold still. About a minute." : "Applying " + style.Name + "...") + "\n\nStarting the camera...");
-                    panel(new double[9], white);
+                    panel(new double[PanelN], white);
                     string key = null;
                     Dispatcher.Invoke(new Action(() => key = CamKey()));
                     if (rec.InitCamera != key)
@@ -2564,56 +2684,72 @@ namespace Prompter
                     Func<LightMeas, double[]> rel = q => { double room = LightCheckAnalysis.RoomLevel(q, face); return q.Zone.Select(v => v / room).ToArray(); };
                     var m0 = shoot();
                     int glareLimit = Math.Max(20, face.Width * face.Height / 4 / 4 / 150);
-                    double[] baseZ = rel(m0), d; bool[] usable;
+                    double[] baseZ = rel(m0), d, glareMap; bool[] usable;
 
                     if (remeasure)
                     {
                         log.AppendLine("Screen black: " + LightPlanner.Describe(baseZ, 0) + " (left/right as seen in the picture).");
-                        d = new double[36]; usable = new bool[9];
-                        for (int i = 0; i < 9; i++)
+                        d = new double[PanelN * 4]; usable = new bool[PanelN]; glareMap = new double[PanelN];
+                        LightMeas mb = null; double[] zb = null;
+                        for (int i = 0; i < PanelN; i++)
                         {
-                            say(string.Format("Auto light: testing screen area {0} of 9 ({1})...", i + 1, AreaNames[i]));
-                            // a fresh black reference right before each area cancels the camera's drift
-                            panel(new double[9], white); Thread.Sleep(1000);
-                            var mb = shoot(); var zb = rel(mb);
-                            var lv = new double[9]; lv[i] = 1; panel(lv, white);
+                            say(string.Format("Auto light: testing screen strip {0} of {1} ({2})...", i + 1, PanelN, AreaNames[i]));
+                            // a fresh black reference every third strip cancels the camera's drift (every strip took too long)
+                            if (i % 3 == 0) { panel(new double[PanelN], white); Thread.Sleep(1000); mb = shoot(); zb = rel(mb); }
+                            var lv = new double[PanelN]; lv[i] = 1; panel(lv, white);
                             Thread.Sleep(1200);
                             var mi = shoot();
                             var zi = rel(mi);
                             for (int j = 0; j < 4; j++) d[i * 4 + j] = Math.Max(0, zi[j] - zb[j]);   // light only adds; negatives are noise
                             double refl = LightCheckAnalysis.Reflection(mb, mi, face);
                             int glare = mi.Glare - mb.Glare;
+                            glareMap[i] = Math.Max(0, glare);
                             double lift = (d[i * 4] + d[i * 4 + 1]) / 2 / Math.Max(0.01, (baseZ[0] + baseZ[1]) / 2);
-                            usable[i] = lift > 0.03 && refl < 0.35 && glare < glareLimit;
-                            log.AppendLine(string.Format("  {0,-13} face left +{1:0}%  right +{2:0}%  top +{3:0}%  bottom +{4:0}%  reflection {5:0.00}  glare {6} -> {7}",
+                            // A mirror reflection (the screen in a window or picture glass behind you) is a spot that jumps
+                            // far more than your face does. In a dark room, nearby things (a chair, a varnished door frame)
+                            // simply catch spill light; they brighten less than the face, so that is not a reflection.
+                            double faceInc = (d[i * 4] + d[i * 4 + 1]) / 2;
+                            bool reflects = refl >= 0.35 && refl >= faceInc;
+                            usable[i] = lift > 0.03 && !reflects && glare < glareLimit;
+                            log.AppendLine(string.Format("  {0,-19} face left +{1:0}%  right +{2:0}%  top +{3:0}%  bottom +{4:0}%  reflection {5:0.00} (face +{8:0.00})  glare {6} -> {7}",
                                 AreaNames[i], 100 * d[i * 4] / Math.Max(0.01, baseZ[0]), 100 * d[i * 4 + 1] / Math.Max(0.01, baseZ[1]),
                                 100 * d[i * 4 + 2] / Math.Max(0.01, baseZ[2]), 100 * d[i * 4 + 3] / Math.Max(0.01, baseZ[3]), refl, glare,
-                                usable[i] ? "use" : (refl >= 0.35 ? "skip (reflection)" : glare >= glareLimit ? "skip (glasses glare)" : "skip (too little)")));
+                                usable[i] ? "use" : (reflects ? "skip (reflection)" : glare >= glareLimit ? "skip (glasses glare)" : "skip (too little)"), faceInc));
                         }
+                        // keep the scan's reasons with the command log, so a review can see why areas were skipped
+                        try { File.AppendAllText(System.IO.Path.Combine(appDir, "autolight.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " SCAN glare limit " + glareLimit + Environment.NewLine + log + Environment.NewLine); } catch { }
                         if (!usable.Any(u => u)) throw new Exception("no screen area lights your face without glare or a reflection. Keep the screen black and add a lamp behind the monitor instead.\n\n" + log);
-                        double[] fd = d, fb = baseZ; bool[] fu = usable;
-                        Dispatcher.Invoke(new Action(() => { cfg.MapBase = (double[])fb.Clone(); cfg.MapD = fd; cfg.MapUsable = fu; SaveSoon(); }));
+                        double[] fd = d, fb = baseZ, fg = glareMap; bool[] fu = usable; int fl = glareLimit;
+                        Dispatcher.Invoke(new Action(() => { cfg.MapBase = (double[])fb.Clone(); cfg.MapD = fd; cfg.MapUsable = fu; cfg.MapGlare = fg; cfg.MapGlareLimit = fl; cfg.MapWhere = Where(); SaveSoon(); }));
                     }
-                    else { d = cfg.MapD; usable = cfg.MapUsable; }
+                    else { d = cfg.MapD; usable = cfg.MapUsable; glareMap = cfg.MapGlare; }
 
                     // key side: as asked, or the side the room already lights (so the light looks motivated)
                     int keyZone = keySide == "left" ? 0 : keySide == "right" ? 1 : (baseZ[0] >= baseZ[1] ? 0 : 1);
 
                     // plan, apply, measure, correct the model with what the camera actually saw, plan again
                     string[] tints = null; double[] plan = null, z = null, predicted = null;
-                    for (int round = 0; round < 3; round++)
+                    double budget = glareLimit;
+                    for (int round = 0; round < 6; round++)
                     {
-                        say(string.Format("{0}: shaping the light (round {1} of 3)...", style.Name, round + 1));
-                        plan = LightPlanner.Plan(baseZ, d, usable, style, keyZone, out tints);
+                        say(string.Format("{0}: shaping the light (round {1})...", style.Name, round + 1));
+                        plan = LightPlanner.Plan(baseZ, d, usable, style, keyZone, out tints, glareMap, budget);
                         var eff = plan.Select((v, i) => v * LightPlanner.Lum(tints[i])).ToArray();
                         predicted = LightPlanner.Predict(baseZ, d, eff);
                         panel(plan, tints); Thread.Sleep(1400);
                         var m = shoot(); z = rel(m);
-                        if (m.Glare - m0.Glare >= glareLimit * 2)
-                        {   // the combination flares the glasses: drop the strongest area and replan
-                            int worst = Enumerable.Range(0, 9).Where(i => usable[i]).OrderByDescending(i => plan[i]).First();
-                            usable = (bool[])usable.Clone(); usable[worst] = false;
-                            log.AppendLine("Dropped " + AreaNames[worst] + ": glare on your glasses with the other areas on.");
+                        int gotGlare = m.Glare - m0.Glare;
+                        log.AppendLine(string.Format("Round {0}: lens glare {1} (limit {2}).", round + 1, gotGlare, glareLimit));
+                        if (gotGlare >= glareLimit && round < 5)
+                        {   // the strips together still flare the glasses: drop the one adding the most glare, tighten the budget
+                            var lit = Enumerable.Range(0, PanelN).Where(i => usable[i] && plan[i] > 0.01).ToList();
+                            if (lit.Count > 0)
+                            {
+                                int worst = lit.OrderByDescending(i => plan[i] * (glareMap[i] + 1)).First();
+                                usable = (bool[])usable.Clone(); usable[worst] = false;
+                                log.AppendLine("Dropped " + AreaNames[worst] + ": glare on your glasses with the others on.");
+                            }
+                            budget *= 0.7;
                             continue;
                         }
                         // the model is linear; nudge the black-screen baseline by the miss so the next plan lands closer
@@ -2621,6 +2757,10 @@ namespace Prompter
                         for (int j = 0; j < 4; j++) { err += Math.Abs(Math.Log(Math.Max(0.01, z[j]) / Math.Max(0.01, predicted[j]))); baseZ[j] += (z[j] - predicted[j]) * 0.8; }
                         if (err < 0.12) break;
                     }
+
+                    try { File.AppendAllText(System.IO.Path.Combine(appDir, "autolight.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " PLAN" + Environment.NewLine +
+                        string.Join(Environment.NewLine, log.ToString().Split('\n').Where(l => l.StartsWith("Round") || l.StartsWith("Dropped")).Select(l => l.TrimEnd())) + Environment.NewLine +
+                        "  levels " + string.Join(" ", plan.Select(v => (v * 100).ToString("0"))) + Environment.NewLine); } catch { }
 
                     // white balance for the style's skin tone
                     Func<LightMeas, double> rb = q => q.FaceR / Math.Max(1, q.FaceB);
@@ -2652,15 +2792,15 @@ namespace Prompter
                     bool allOff = fplan.All(v => v <= 0.01);
                     if (allOff)
                         sb.AppendLine(string.Format("The screen stays dark: the room already gives this look ({0}) and your face is lit well enough.", LightPlanner.Describe(baseZ, keyZone)));
-                    else if (Enumerable.Range(0, 9).Where(i => fplan[i] > 0.01).All(i => d[i * 4 + keyZone] < d[i * 4 + 1 - keyZone]))
+                    else if (Enumerable.Range(0, PanelN).Where(i => fplan[i] > 0.01).All(i => d[i * 4 + keyZone] < d[i * 4 + 1 - keyZone]))
                         sb.AppendLine(string.Format("The room light on {0} is the key; the screen lifts your face and fills the shadow side softly.", keyZone == 0 ? "your right" : "your left"));
                     if (style.KeyFill > 1.3 && gotKF < style.KeyFill * 0.8)
                         sb.AppendLine(string.Format("Contrast is {0:0.0}:1 of the style's {1:0.0}:1. Something lights your shadow side ({2}): the screen can only add light. Black out or turn away anything bright on {3} (a laptop screen, a window, a lamp), or make the key light on {4} stronger, then press Apply style.{5}",
                             gotKF, style.KeyFill, keyZone == 0 ? "your left" : "your right", keyZone == 0 ? "your left" : "your right", keyZone == 0 ? "your right" : "your left",
                             cfg.BlackoutAll ? "" : " Menu > Black out all screens blacks out the laptop during takes."));
                     sb.AppendLine("Screen areas:");
-                    for (int i = 0; i < 9; i++)
-                        sb.AppendLine(string.Format("  {0,-13} {1}", AreaNames[i], !usable[i] ? "off (glare / reflection / no effect)" : fplan[i] <= 0.01 ? "off" : string.Format("{0:0}%  {1}", fplan[i] * 100, ftints[i])));
+                    for (int i = 0; i < PanelN; i++)
+                        sb.AppendLine(string.Format("  {0,-19} {1}", AreaNames[i], !usable[i] ? "off (glare / reflection / no effect)" : fplan[i] <= 0.01 ? "off" : string.Format("{0:0}%  {1}", fplan[i] * 100, ftints[i])));
                     if (log.Length > 0) { sb.AppendLine(); sb.Append(log); }
                     result = sb.ToString();
                 }
@@ -2673,7 +2813,13 @@ namespace Prompter
                 {
                     autoLightRunning = false;
                     string text = result;
-                    Dispatcher.BeginInvoke(new Action(() => { panelOverride = null; panelColorsOverride = null; ShowPanel(cfg.ScreenLight ? cfg.PanelLevels : null); status.Text = text; if (done != null) done(); }));
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        panelOverride = null; panelColorsOverride = null; ShowPanel(cfg.ScreenLight ? cfg.PanelLevels : null); status.Text = text;
+                        foreach (var w in hidden) { try { w.Show(); } catch { } }
+                        KeepStripOnTop();
+                        if (done != null) done();
+                    }));
                 }
             }) { IsBackground = true }.Start();
         }
@@ -2814,6 +2960,7 @@ namespace Prompter
                 case Key.S: if (lightWin != null && applyBtn != null && applyBtn.IsEnabled) applyBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); else handled = false; break;
                 case Key.A: if (lightWin != null && autoBtn != null && autoBtn.IsEnabled) autoBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); else handled = false; break;
                 case Key.T: OpenTakesFolder(); break;
+                case Key.G: OpenLook(); break;
                 case Key.F1: case Key.OemQuestion: ToggleHelp(); break;
                 case Key.H: WindowState = WindowState.Minimized; break;
                 case Key.F5: StartPause(); break;   // some clickers send F5 to start a show

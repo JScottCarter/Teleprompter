@@ -1,0 +1,21 @@
+{
+ "Temperature": 4700,
+ "Tint": 3,
+ "Exposure": 0.05,
+ "Contrast": 18,
+ "Highlights": -45,
+ "Shadows": 18,
+ "Whites": -5,
+ "Blacks": 15,
+ "Clarity": 15,
+ "Vibrance": 12,
+ "Saturation": -10,
+ "Sharpening": 35,
+ "Sharpen Radius": 1.0,
+ "Noise Reduction": 25,
+ "Vignette": -30,
+ "Vignette Feather": 70,
+ "Background Blur": 70,
+ "Focus Depth": 80,
+ "Focus Falloff": 70
+}
