@@ -363,14 +363,14 @@ if a.burn and a.srt:
     for k, (t0, t1, lines) in enumerate(blocks):
         f0, f1 = 1 + int(round(t0 * fps)), 1 + int(round(t1 * fps))
         c = sed.strips.new_effect("cap%03d" % k, "TEXT", channel=4, frame_start=f0, length=max(4, f1 - f0))
-        c.text = "\n".join(lines)
+        c.text = " ".join(lines) if vertical else "\n".join(lines)   # vertical: one block, wrapped to the narrow frame
         if capfont: c.font = capfont
-        c.font_size = int(round(W * 0.052 if vertical else H * 0.044)); c.color = (1, 1, 1, 1)
+        c.font_size = int(round(W * 0.048 if vertical else H * 0.044)); c.color = (1, 1, 1, 1)
         c.use_box, c.box_color, c.box_margin = True, (0.03, 0.04, 0.05, 0.62), 0.012
         if hasattr(c, "box_roundness"): c.box_roundness = 0.5
         c.use_shadow, c.shadow_color, c.shadow_blur, c.shadow_offset = True, (0, 0, 0, 0.5), 0.5, 0.01
-        c.wrap_width = 0.86 if vertical else 0.9
-        c.location = (0.5, 0.24 if vertical else 0.07)            # vertical: above the app's buttons and title
+        c.wrap_width = 0.88 if vertical else 0.9
+        c.location = (0.5, 0.17 if vertical else 0.07)            # vertical: below the chin, above the app's buttons
         c.anchor_x, c.anchor_y = "CENTER", "BOTTOM"; c.alignment_x = "CENTER"
     print("EDIT burned in %d caption cues" % len(blocks))
 snd = sed.strips.new_sound("voice", voice, channel=1, frame_start=1)
