@@ -1,6 +1,8 @@
 @echo off
 rem Drag the chosen takes (one per segment) onto this file. They are joined in FILE-NAME order,
-rem trimmed to the first and last word, cleaned, set to -16 LUFS, and saved as podcast.wav + podcast.mp3
+rem trimmed to the first and last word, cleaned with the Sound check's voice settings (voice_profile.json beside the
+rem takes), pauses tightened (the list is in podcast_pauses.txt, with possible misspeaks to check by ear; add
+rem --no-trim to the last line to keep the pauses as spoken), set to -16 LUFS, and saved as podcast.wav + podcast.mp3
 rem in a "podcast" folder beside the takes folder. Name segment scripts part1, part2, ... so the order is right.
 if "%~1"=="" (echo Drag one take per segment onto this file. & pause & exit /b)
 set "BL=%~dp0..\Blender\blender-5.2.3\blender.exe"

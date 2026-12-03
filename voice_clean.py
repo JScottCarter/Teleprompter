@@ -1,6 +1,9 @@
 """Clean up a band-limited voice track (webcam or Bluetooth headset mic) without any downloads.
 
-    <tts>/.venv/Scripts/python.exe voice_clean.py in.wav out.wav [--lufs -14] [--air 1.0] [--tone -62]
+    <tts>/.venv/Scripts/python.exe voice_clean.py in.wav out.wav [--lufs -14] [--air 1.0] [--tone -62] [--profile voice.json]
+
+--profile: the settings a Sound check saved for this mic and room (voice\<mic>.json, or the voice_profile.json the
+teleprompter puts beside podcast takes). Then voice_chain.py does the work instead of the fixed chain below.
 
 What it does (all plain DSP with numpy/scipy):
   high-pass 80 Hz          rumble and desk thumps
@@ -24,7 +27,21 @@ ap.add_argument("inp"); ap.add_argument("out")
 ap.add_argument("--lufs", type=float, default=-14.0)
 ap.add_argument("--air", type=float, default=1.0)
 ap.add_argument("--tone", type=float, default=-62.0)
+ap.add_argument("--profile")
+ap.add_argument("--blend", action="store_true", help="the audio is a two-mic blend: use the profile's blend settings")
 a = ap.parse_args()
+
+if a.profile:
+    import json, os, sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import voice_chain as vc
+    p = json.load(open(a.profile, encoding="utf-8"))
+    p = p["blend"]["profile"] if a.blend and isinstance(p.get("blend"), dict) and p["blend"].get("profile") else p.get("profile", p)
+    x, sr = vc.read_wav(a.inp)
+    y = vc.master(vc.process(x, sr, p), sr, a.lufs)
+    vc.write_wav(a.out, y, sr)
+    print("voice_clean: sound check profile, %.1f -> %.1f LUFS, peak %.1f dBFS" % (vc.loudness(x, sr), vc.loudness(y, sr), 20 * np.log10(np.abs(y).max() + 1e-9)))
+    sys.exit(0)
 
 w = wave.open(a.inp); sr = w.getframerate(); ch = w.getnchannels()
 x = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float64) / 32768

@@ -41,14 +41,14 @@ FOLLOW MODES (V switches)
 MICROPHONE
   Voice follow uses the mic picked under "Voice follow mic" (default: the same mic as the recording).
   The gold word runs slightly ahead of what was recognised, at your own pace, so it sits on the word you are
-  saying; it never runs into the next sentence before you get there. The recording uses the mic picked in the menu (Recording mic),
+  saying; it never runs into the next sentence before you get there. The recording uses the mic picked in the menu (Sound > Microphone),
   default = Windows default. AirPods work, but Windows records them at phone-call quality (16 kHz) and switches
   their sound to call mode; the Samsung camera's mic usually sounds better in the video. Try both.
 
 LIGHT
   Blackout   From Record until the take is saved, the strip's screen turns black (the strip stays on top), so the
              monitor does not light you from below or show up as a bright reflection in glass behind you.
-             L keeps it black all the time. Right-click menu: turn it off for takes, or black out all screens.
+             L keeps it black all the time. Menu > Screen: turn it off for takes, or black out all screens.
   Auto light (button in the Light check, or A while it is open): uses the screen behind the strip as a light.
              Scans each ninth of the screen (black reference, then that area) and measures how it lights the left,
              right, top and bottom of your face, glare on your glasses and reflections behind you. Then it sets
@@ -60,7 +60,7 @@ LIGHT
              "Apply style" reuses the last scan (about 15 s). Hold still and look at the lens during a scan;
              it retakes if you move. The screen can only add light: if the room already lights your shadow side,
              the report says which lamp to dim for more contrast. The result is used for
-             every take (menu: Screen light during takes; Camera back to automatic). Run it again when the room
+             every take (menu > Picture: Light my face with the screen; Camera back to automatic). Run it again when the room
              light changes (daylight vs lamps). Exposure stays automatic: this camera's manual exposure is black.
   K          Light check before you record: blacks out the screen, takes a camera snapshot, finds your face and
              reports face brightness (aim 110 to 170 of 255), even light left/right, background brighter than you,
@@ -70,7 +70,9 @@ OTHER KEYS
   F1 or ?  all keys          O  open script     Ctrl+V  paste a script     E  edit the script
   Ctrl +/- or Ctrl+wheel     text size          C  place under the camera  X  mirror text
   P  camera framing preview (only between takes)  R  recording on/off       F11  click-through
-  Right-click (or the menu button) for camera, mic, countdown length, length warning, background.
+  Right-click (or the menu button) for the menu. Top: the take. Mode: Video, Podcast or Practice. Then one submenu each for
+  Script, Follow, Text, Sound (sound check, microphone), Picture (camera, light, look), Screen (blackout, position)
+  and Takes (folder, countdown, length warning). Submenu titles show the current choice; on/off items show a tick.
 
 LOOK (G, between takes): grade a take like Lightroom
   Opens on the newest take. Sliders: White balance, Tone (Exposure, Contrast, Highlights, Shadows, Whites, Blacks),
@@ -101,13 +103,18 @@ OTHER PROGRAMS
 FILES
   Teleprompter.bat  start it (double-click, or drop a script on it)
   Teleprompter.ps1  launcher (compiles Teleprompter.cs at start, about 2 seconds)
-  Teleprompter.cs   the app          recorder.ps1  camera recording, face detection, camera controls
+  Teleprompter.cs   the app          recorder.ps1  camera and audio-only recording, face detection, camera controls
   whisper_follow.py voice follow (Whisper on the GPU)
   take_srt.py       subtitles for a take, worded like the script, timed to what was said
   Edit Take.bat     first-pass edit: punch-in cuts, the look, 16:9 + 9:16 (see FIRST-PASS EDIT)
   edit_take.py      Blender edit of a take: automatic cut with 1 s lead-in and hold, -14 LUFS, crop,
                     optional burned-in captions (--burn) and voice cleanup (--clean)
-  voice_clean.py    EQ, "air" and room tone for band-limited mics
+  voice_clean.py    EQ, "air" and room tone for band-limited mics (--profile: a sound check's settings instead)
+  Podcast.cs        the Sound check window (N)     sound_check.py  compares the mics and chooses the settings
+  voice_chain.py    measures a voice and applies a profile: low cut, noise reduction, tone, de-esser, compressor, air
+  voice\            sound check results, one per mic (local, not in git)
+  voice_blend.py    blends a second mic's top end into a podcast take
+  pause_trim.py     tightens pauses and flags possible misspeaks (Whisper)     audacity_ctl.py  drives Audacity
   Look.cs           the Look window (G)       grade_take.py  the look in Blender (also --serve for the window)
   depth_take.py     depth per frame for the background blur (Depth Anything V2 Small, Apache-2.0)
   looks\            named looks (evening.json, office.json); _active.txt names the one Edit Take uses
@@ -132,6 +139,16 @@ EDITING A TAKE (run from this folder)
      (give take_srt the same start and end as the edit; set HF_HOME=<tts>\hf-cache)
 
 
+AUDACITY (hand edits after a take; Claude can drive it)
+  A portable Audacity 3.7.9 sits beside this folder (..\Audacity; scripting switched on in its Portable Settings).
+  audacity_ctl.py sends it commands while you watch and listen in its window:
+    <tts>\.venv\Scripts\python.exe audacity_ctl.py open take.wav       new project with the take
+    ... audacity_ctl.py cut 12.4 15.1       remove a stretch (seconds)      ... silence 40.2 40.6    mute a breath or click
+    ... audacity_ctl.py labels              regions you marked with Ctrl+B  ... export out.wav       (or .mp3)
+    ... audacity_ctl.py do "Normalize: PeakLevel=-1"    any Audacity command (audacity_ctl.py help lists them)
+  Mark what you want gone with labels (select, Ctrl+B) and ask Claude to cut the labelled parts, or just say the times.
+  Audacity 4 has no scripting pipe yet, so it cannot be driven this way; keep it for your own use.
+
 FIRST-PASS EDIT (Edit Take.bat)
   Drag a take (or several) onto Edit Take.bat. In the "edit" folder beside the takes folder you get:
     <take>_16x9.mp4 + <take>_16x9.srt   YouTube (upload the .srt as subtitles)
@@ -149,6 +166,28 @@ FIRST-PASS EDIT (Edit Take.bat)
 
 
 PODCAST (audio only)
+  Sound check first (N, or right-click > Sound check): sit where you will record, stay quiet for 3 seconds, then read
+  the text on screen. Every ticked microphone records that one reading at once, with and without Windows' own voice
+  processing. The window then shows which mic is best (noise under your voice, how high it reaches, echo, clipping),
+  the mic level to use, what to change in the room, and the voice settings it chose. Listen to Before and the six
+  styles (Natural, Warm, Bright, Professional, Jazz, Blues; hover for what each is), pick one, press "Use these
+  settings". "Open my last sound check" brings the last reading back to try another style without reading again. If it changed the mic level it asks you to read once more.
+  Do it again when you change mic, room or distance. Headset mics are unticked: testing one puts it in call mode.
+  Podcast mode (D): takes record the mic only, as lossless <script>_take_NN.wav, opened the way the sound check found
+  best. No camera, no blackout, no screen light. The mic level is put back when the mic is released.
+  The settings are saved per mic in voice\ and copied beside the takes as voice_profile.json; Make Podcast uses them.
+  Make Podcast also tightens the pauses: 0.65 s after a sentence, 0.40 s after a comma, 0.20 s for a hesitation
+  inside a phrase. It only shortens, and it cuts from the middle of a pause so the room tone stays. podcast_pauses.txt
+  lists every cut and any possible misspeak (a word said twice; with --script, words that differ from the script).
+  Misspeaks are never cut for you. The untrimmed voice is podcast\_build\podcast_untrimmed.wav; --no-trim turns it off.
+  On its own: pause_trim.py in.wav out.wav, or --dry for a cut list to use in Audacity.
+  Two-mic blend: when the sound check finds a second mic that hears clearly higher than the best one (a headset stops
+  at 8 kHz, the laptop's mics reach 12.5), it offers to blend them: the best mic for the voice, the other only above
+  6.5 kHz and only while you speak. The box is ticked by default; untick it to hear and use the one mic alone. With
+  it on, every podcast take also records the second mic to takes\air\<same name>, and Make Podcast lines the two up
+  and blends them (it says BLEND ok, or BLEND skipped and uses the main mic if they do not line up).
+  Switch it off or on later: menu > Sound > Blend. For one build only: add --no-blend in Make Podcast.bat.
+  If you run a sound check again, the blend needs both mics ticked there.
   Record each segment as its own script (name them ..._part1.txt, ..._part2.txt) so a stumble only costs that part.
   Pick the best take of each part and drag them all onto "Make Podcast.bat". It trims each take to the first and last
   word (skipping the countdown), joins them with a short pause, cleans the voice, sets -16 LUFS and writes

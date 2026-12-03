@@ -37,6 +37,7 @@ namespace Prompter
         public int LeadIn = 3;                // seconds of countdown after recording starts
         public int Tail = 3;                  // seconds kept rolling after the last word / stop (the edit keeps 1 s of it)
         public bool Record = true;
+        public bool Podcast = false;          // audio only: no camera, lossless WAV takes, no blackout or screen light (D)
         public string Camera = "Samsung SlimFit Cam";
         public string Quality = "1080";
         public string Mic = "";               // recording mic; empty = Windows default
@@ -1236,7 +1237,8 @@ namespace Prompter
             "Up / Down\tSpeed mode: 5 words a minute slower/faster. Other modes: line back/forward.\n" +
             "PgUp / PgDn\tSentence back / forward (presenter clickers send these). Left/Right too.\n" +
             "Mouse wheel\tScroll. Ctrl+wheel or Ctrl +/-: text size.\n" +
-            "R\t\tRecording on/off.        P\tCamera framing preview.\n" +
+            "D\t\tMode: video, or podcast (audio only, WAV takes, no camera).     R  Practice: nothing is recorded.\n" +
+            "N\t\tSound check: best mic, level and voice settings.     P  Camera framing preview.\n" +
             "O\t\tOpen script.   Ctrl+V  Paste script.   E  Edit script.\n" +
             "F\t\tFocus mode on/off: one short phrase at a time right under the lens (eyes stay still).\n" +
             "C\t\tPlace the strip under the camera.     X  Mirror text.\n" +
@@ -1247,103 +1249,240 @@ namespace Prompter
             "Voice follow listens on the Windows default microphone. It only ever moves forward, ignores ad-libs and waits when you pause.\n" +
             "Takes are saved next to the script in a 'takes' folder, with takes_log.csv (start of text, markers, bad flag).";
 
+        // The menu: the take on top, then what you are making (Mode), then one submenu per thing you set up.
+        // Submenu titles show the current choice, and every on/off item shows a tick.
         ContextMenu BuildMenu()
         {
             var m = new ContextMenu();
+            var refresh = new List<Action>();      // run each time the menu opens
             Func<string, string, Action, MenuItem> item = (h, g, a) => { var mi = new MenuItem { Header = h, InputGestureText = g }; mi.Click += (s, e) => a(); return mi; };
-            m.Items.Add(item("Start / pause take", "Space", StartPause));
-            m.Items.Add(item("Start over (new take)", "Home", Restart));
-            m.Items.Add(item("Stop take", "Esc", StopTake));
-            m.Items.Add(new Separator());
-            m.Items.Add(item("Open script...", "O", OpenScript));
-            m.Items.Add(item("Paste script", "Ctrl+V", PasteScript));
-            m.Items.Add(item("Edit script...", "E", EditScript));
-            m.Items.Add(new Separator());
-            var follow = new MenuItem { Header = "Follow" };
-            foreach (var mode in new[] { "voice", "speed", "manual" })
+            Func<string, string, Func<bool>, Action, MenuItem> tick = (h, g, get, a) =>
             {
-                string md = mode;
-                var mi = new MenuItem { Header = md == "voice" ? "My voice" : md == "speed" ? "Steady speed" : "Manual (keys / clicker)", IsCheckable = true };
-                mi.Click += (s, e) => SetMode(md);
-                follow.Items.Add(mi);
-            }
-            follow.SubmenuOpened += (s, e) => { foreach (MenuItem mi in follow.Items) mi.IsChecked = ((string)mi.Header).StartsWith(cfg.Mode == "voice" ? "My" : cfg.Mode == "speed" ? "Steady" : "Manual"); };
+                var mi = new MenuItem { Header = h, InputGestureText = g, IsCheckable = true };
+                mi.Click += (s, e) => a();
+                refresh.Add(() => { mi.IsChecked = get(); });
+                return mi;
+            };
+            Func<string, Action<MenuItem>, MenuItem> lazy = (h, fill) =>
+            {   // a list that is looked up when it opens (cameras, mics)
+                var mi = new MenuItem { Header = h };
+                mi.Items.Add(new MenuItem { Header = "..." });
+                mi.SubmenuOpened += (s, e) => { if (e.OriginalSource == mi) fill(mi); };
+                return mi;
+            };
+            m.Opened += (s, e) => { foreach (var r in refresh) r(); };
+
+            // ---- the take
+            var takeItem = item("Record take", "Space", StartPause);
+            var againItem = item("Start over as a new take", "Home", Restart);
+            var stopItem = item("Stop and save", "Esc", StopTake);
+            refresh.Add(() =>
+            {
+                takeItem.Header = state == State.Idle ? (!cfg.Record ? "Start reading (not recording)" : cfg.Podcast ? "Record podcast take" : "Record take")
+                    : state == State.Paused ? "Resume" : state == State.Running ? "Pause" : state == State.Countdown ? "Skip the countdown" : "Record take";
+                takeItem.IsEnabled = state != State.Arming && state != State.Ending;
+                stopItem.IsEnabled = state != State.Idle;
+            });
+            m.Items.Add(takeItem); m.Items.Add(againItem); m.Items.Add(stopItem);
+            m.Items.Add(new Separator());
+
+            // ---- what you are making
+            var mode = new MenuItem();
+            mode.Items.Add(tick("Video (camera and mic)", "", () => !cfg.Podcast && cfg.Record, () => { cfg.Record = true; SetPodcast(false); SaveSoon(); }));
+            mode.Items.Add(tick("Podcast (audio only)", "D", () => cfg.Podcast && cfg.Record, () => { cfg.Record = true; SetPodcast(true); SaveSoon(); }));
+            mode.Items.Add(tick("Practice (prompter only, nothing recorded)", "R", () => !cfg.Record, () => { if (cfg.Record) ToggleRecord(); }));
+            refresh.Add(() => { mode.Header = "Mode:  " + (!cfg.Record ? "Practice" : cfg.Podcast ? "Podcast" : "Video"); });
+            m.Items.Add(mode);
+            m.Items.Add(new Separator());
+
+            // ---- the script and how it moves
+            var script = new MenuItem { Header = "Script" };
+            script.Items.Add(item("Open...", "O", OpenScript));
+            script.Items.Add(item("Paste from the clipboard", "Ctrl+V", PasteScript));
+            script.Items.Add(item("Edit...", "E", EditScript));
+            m.Items.Add(script);
+
+            var follow = new MenuItem();
+            follow.Items.Add(tick("My voice", "", () => cfg.Mode == "voice", () => SetMode("voice")));
+            follow.Items.Add(tick("Steady speed", "", () => cfg.Mode == "speed", () => SetMode("speed")));
+            follow.Items.Add(tick("Manual (keys or clicker)", "", () => cfg.Mode == "manual", () => SetMode("manual")));
+            follow.Items.Add(new Separator());
+            follow.Items.Add(lazy("Listen on", FillFollowMicMenu));
+            refresh.Add(() => { follow.Header = "Follow:  " + (cfg.Mode == "voice" ? "my voice" : cfg.Mode == "speed" ? "steady speed, " + cfg.Wpm + " wpm" : "manual"); });
             m.Items.Add(follow);
-            var recItem = new MenuItem { Header = "Record takes", IsCheckable = true, InputGestureText = "R" };
-            recItem.Click += (s, e) => ToggleRecord();
-            m.Items.Add(recItem);
-            var camMenu = new MenuItem { Header = "Camera" };
-            camMenu.SubmenuOpened += (s, e) => { if (e.OriginalSource == camMenu) FillCameraMenu(camMenu); };
-            camMenu.Items.Add(new MenuItem { Header = "..." });
-            m.Items.Add(camMenu);
-            var micMenu = new MenuItem { Header = "Recording mic" };
-            micMenu.SubmenuOpened += (s, e) => { if (e.OriginalSource == micMenu) FillMicMenu(micMenu); };
-            micMenu.Items.Add(new MenuItem { Header = "..." });
-            m.Items.Add(micMenu);
-            var followMic = new MenuItem { Header = "Voice follow mic" };
-            followMic.SubmenuOpened += (s, e) => { if (e.OriginalSource == followMic) FillFollowMicMenu(followMic); };
-            followMic.Items.Add(new MenuItem { Header = "..." });
-            m.Items.Add(followMic);
-            m.Items.Add(item("Framing preview", "P", TogglePreview));
-            var lead = new MenuItem { Header = "Countdown" };
-            foreach (int sec in new[] { 0, 2, 3, 5, 8 })
-            {
-                int sc = sec; var mi = new MenuItem { Header = sc + " s", IsCheckable = true };
-                mi.Click += (s, e) => { cfg.LeadIn = sc; Toast("Countdown " + sc + " s"); SaveSoon(); };
-                lead.Items.Add(mi);
-            }
-            lead.SubmenuOpened += (s, e) => { foreach (MenuItem mi in lead.Items) mi.IsChecked = (string)mi.Header == cfg.LeadIn + " s"; };
-            m.Items.Add(lead);
-            var target = new MenuItem { Header = "Length warning" };
-            foreach (int sec in new[] { 0, 60, 90, 175, 600, 900 })
-            {
-                int sc = sec; var mi = new MenuItem { Header = sc == 0 ? "Off" : FormatTime(sc), IsCheckable = true };
-                mi.Click += (s, e) => { cfg.TargetSeconds = sc; SaveSoon(); };
-                target.Items.Add(mi);
-            }
-            target.SubmenuOpened += (s, e) => { foreach (MenuItem mi in target.Items) mi.IsChecked = (string)mi.Header == (cfg.TargetSeconds == 0 ? "Off" : FormatTime(cfg.TargetSeconds)); };
-            m.Items.Add(target);
-            m.Items.Add(new Separator());
-            m.Items.Add(item("Bigger text", "Ctrl +", () => SetFont(cfg.FontSize + 4)));
-            m.Items.Add(item("Smaller text", "Ctrl -", () => SetFont(cfg.FontSize - 4)));
+
+            var text = new MenuItem { Header = "Text" };
+            text.Items.Add(item("Bigger", "Ctrl +", () => SetFont(cfg.FontSize + 4)));
+            text.Items.Add(item("Smaller", "Ctrl -", () => SetFont(cfg.FontSize - 4)));
+            text.Items.Add(new Separator());
+            text.Items.Add(tick("Focus: one phrase under the lens", "F", () => cfg.Focus, ToggleFocus));
+            text.Items.Add(tick("Centre the lines", "", () => cfg.Center, () => { cfg.Center = !cfg.Center; ApplyFont(); SaveSoon(); }));
+            text.Items.Add(tick("Mirror", "X", () => cfg.Mirror, ToggleMirror));
+            text.Items.Add(new Separator());
             var op = new MenuItem { Header = "Background" };
             foreach (int pct in new[] { 60, 75, 88, 100 })
             {
-                int p = pct; var mi = new MenuItem { Header = p + "%" };
-                mi.Click += (s, e) => { cfg.BackOpacity = p / 100.0; ApplyBackground(); SaveSoon(); };
-                op.Items.Add(mi);
+                int p = pct;
+                op.Items.Add(tick(p + "%", "", () => Math.Abs(cfg.BackOpacity - p / 100.0) < 0.01, () => { cfg.BackOpacity = p / 100.0; ApplyBackground(); SaveSoon(); }));
             }
-            m.Items.Add(op);
-            m.Items.Add(item("Focus mode (one phrase under the lens)", "F", ToggleFocus));
-            m.Items.Add(item("Centre lines on/off", "", () => { cfg.Center = !cfg.Center; ApplyFont(); SaveSoon(); }));
-            m.Items.Add(item("Mirror text", "X", ToggleMirror));
-            var blk = new MenuItem { Header = "Black out now (always)", IsCheckable = true, InputGestureText = "L" };
-            blk.Click += (s, e) => ToggleBlackout();
-            var blkAll = new MenuItem { Header = "Black out all screens", IsCheckable = true };
-            blkAll.Click += (s, e) => { cfg.BlackoutAll = !cfg.BlackoutAll; ApplyBlackout(); SaveSoon(); };
-            var blkTakes = new MenuItem { Header = "Black out during takes", IsCheckable = true };
-            blkTakes.Click += (s, e) => { cfg.BlackoutTakes = !cfg.BlackoutTakes; ApplyBlackout(); SaveSoon(); };
-            m.Items.Add(blkTakes);
-            m.Opened += (s, e) => { blk.IsChecked = cfg.Blackout; blkAll.IsChecked = cfg.BlackoutAll; blkTakes.IsChecked = cfg.BlackoutTakes; };
-            m.Items.Add(blk); m.Items.Add(blkAll);
-            m.Items.Add(item("Light check / Auto light", "K", LightCheck));
-            var sl = new MenuItem { Header = "Screen light during takes", IsCheckable = true };
-            sl.Click += (s, e) => ToggleScreenLight();
-            m.Opened += (s, e) => { sl.IsChecked = cfg.ScreenLight; };
-            m.Items.Add(sl);
-            m.Items.Add(item("Camera back to automatic", "", ResetCamera));
-            m.Items.Add(item("Place under camera", "C", ToggleCalibrate));
-            m.Items.Add(item("Click-through", "F11", ToggleClickThrough));
+            text.Items.Add(op);
+            m.Items.Add(text);
             m.Items.Add(new Separator());
-            m.Items.Add(item("Open takes folder", "T", OpenTakesFolder));
-            m.Items.Add(item("Look: grade a take like Lightroom...", "G", OpenLook));
+
+            // ---- sound, picture, screen
+            var sound = new MenuItem { Header = "Sound" };
+            sound.Items.Add(item("Sound check (best mic, level, voice settings)...", "N", OpenSoundCheck));
+            var micMenu = lazy("Microphone", FillMicMenu);
+            refresh.Add(() => { micMenu.Header = "Microphone:  " + (cfg.Mic.Length == 0 ? "Windows default" : cfg.Mic); });
+            sound.Items.Add(micMenu);
+            var blendItem = tick("Blend a second mic for the top end (podcast)", "", () => AirMic(VoiceProfile.Load(appDir, cfg.Mic)).Length > 0, ToggleBlend);
+            refresh.Add(() =>
+            {
+                string air = VoiceProfile.BlendMic(VoiceProfile.Load(appDir, cfg.Mic));
+                blendItem.Header = air.Length > 0 ? "Blend in " + air + " for the top end (podcast)" : "Blend a second mic for the top end (needs a sound check)";
+            });
+            sound.Items.Add(blendItem);
+            m.Items.Add(sound);
+
+            var picture = new MenuItem { Header = "Picture" };
+            var camMenu = lazy("Camera", FillCameraMenu);
+            refresh.Add(() => { camMenu.Header = "Camera:  " + cfg.Camera + ", " + cfg.Quality + "p"; });
+            picture.Items.Add(camMenu);
+            picture.Items.Add(item("Framing preview", "P", TogglePreview));
+            picture.Items.Add(new Separator());
+            picture.Items.Add(item("Light check and Auto light...", "K", LightCheck));
+            picture.Items.Add(tick("Light my face with the screen during takes", "", () => cfg.ScreenLight, ToggleScreenLight));
+            picture.Items.Add(item("Camera back to automatic", "", ResetCamera));
+            picture.Items.Add(new Separator());
+            picture.Items.Add(item("Look: grade a take like Lightroom...", "G", OpenLook));
+            refresh.Add(() => { picture.Header = cfg.Podcast ? "Picture (not used in podcast mode)" : "Picture"; });
+            m.Items.Add(picture);
+
+            var screen = new MenuItem { Header = "Screen" };
+            screen.Items.Add(tick("Black during takes", "", () => cfg.BlackoutTakes, () => { cfg.BlackoutTakes = !cfg.BlackoutTakes; ApplyBlackout(); SaveSoon(); }));
+            screen.Items.Add(tick("Black on every screen, not just this one", "", () => cfg.BlackoutAll, () => { cfg.BlackoutAll = !cfg.BlackoutAll; ApplyBlackout(); SaveSoon(); }));
+            screen.Items.Add(tick("Black right now, until switched off", "L", () => cfg.Blackout, ToggleBlackout));
+            screen.Items.Add(new Separator());
+            screen.Items.Add(item("Place the strip under the camera", "C", ToggleCalibrate));
+            screen.Items.Add(tick("Click-through (mouse passes through the strip)", "F11", () => clickThrough, ToggleClickThrough));
+            m.Items.Add(screen);
+
+            // ---- takes
+            var takes = new MenuItem { Header = "Takes" };
+            takes.Items.Add(item("Open the takes folder", "T", OpenTakesFolder));
+            takes.Items.Add(item("Mark the take as bad", "B", MarkBad));
+            takes.Items.Add(item("Drop a marker", "M", Mark));
+            takes.Items.Add(new Separator());
+            var lead = new MenuItem();
+            foreach (int sec in new[] { 0, 2, 3, 5, 8 })
+            {
+                int sc = sec;
+                lead.Items.Add(tick(sc == 0 ? "None" : sc + " s", "", () => cfg.LeadIn == sc, () => { cfg.LeadIn = sc; Toast("Countdown " + sc + " s"); SaveSoon(); }));
+            }
+            refresh.Add(() => { lead.Header = "Countdown:  " + (cfg.LeadIn == 0 ? "none" : cfg.LeadIn + " s"); });
+            takes.Items.Add(lead);
+            var target = new MenuItem();
+            foreach (int sec in new[] { 0, 60, 90, 175, 600, 900 })
+            {
+                int sc = sec;
+                target.Items.Add(tick(sc == 0 ? "Off" : FormatTime(sc), "", () => cfg.TargetSeconds == sc, () => { cfg.TargetSeconds = sc; SaveSoon(); }));
+            }
+            refresh.Add(() => { target.Header = "Warn when longer than:  " + (cfg.TargetSeconds == 0 ? "off" : FormatTime(cfg.TargetSeconds)); });
+            takes.Items.Add(target);
+            m.Items.Add(takes);
+            m.Items.Add(new Separator());
+
             m.Items.Add(item("Keys", "F1", ToggleHelp));
             m.Items.Add(item("Quit", "Ctrl+Q", Close));
-            m.Opened += (s, e) => { recItem.IsChecked = cfg.Record; };
+            foreach (var r in refresh) r();
             return m;
         }
 
+        void SetPodcast(bool on) { if (cfg.Podcast != on) TogglePodcast(); }
+
         string CamKey() { return cfg.Camera + "|" + cfg.Quality + "|" + cfg.Mic; }
+
+        // ---------------------------------------------------------- podcast mode (audio only)
+        // The mic alone, opened the way the last sound check found best for it (Windows processing on or off, mic level).
+        // Without a sound check: processing off, level untouched.
+        string AudioKey(Dictionary<string, object> vp)
+        {
+            return "audio|" + cfg.Mic + "|" + VoiceProfile.Str(vp, "mode", "raw") + "|" + VoiceProfile.Int(vp, "level", -1) + "|" + AirMic(vp);
+        }
+
+        // The second mic of a blended take: the one the sound check found to hear higher than this mic. It is recorded
+        // beside each podcast take (takes\air\) and Make Podcast adds its top end. "" = none, or switched off.
+        string AirMic(Dictionary<string, object> vp) { return VoiceProfile.BlendOn(vp) ? VoiceProfile.BlendMic(vp) : ""; }
+
+        void ToggleBlend()
+        {
+            if (state != State.Idle) { Toast("Stop the take first"); return; }
+            var vp = VoiceProfile.Load(appDir, cfg.Mic);
+            string air = VoiceProfile.BlendMic(vp);
+            if (air.Length == 0) { Toast("No second mic for this one yet: run a sound check (N) with two or more mics ticked", 8); return; }
+            bool on = !VoiceProfile.BlendOn(vp);
+            try
+            {
+                ((Dictionary<string, object>)vp["blend"])["on"] = on;
+                File.WriteAllText(VoiceProfile.PathFor(appDir, cfg.Mic), new JavaScriptSerializer().Serialize(vp));
+            }
+            catch (Exception ex) { Toast("Could not save: " + ex.Message, 8); return; }
+            if (cfg.Podcast) { rec.Send("release", null); rec.InitCamera = null; }     // the next take opens the mics afresh
+            Toast(on ? "Blend on: podcast takes also record " + air + " for the top end" : "Blend off: podcast takes use " + (cfg.Mic.Length > 0 ? cfg.Mic : "the main mic") + " alone", 8);
+        }
+
+        void EnsureMic(Action ok, Action<string> fail)
+        {
+            var vp = VoiceProfile.Load(appDir, cfg.Mic);
+            string key = AudioKey(vp);
+            if (rec.InitCamera == key) { ok(); return; }
+            string air = AirMic(vp);
+            rec.Send("ainit " + cfg.Mic + "|" + VoiceProfile.Str(vp, "mode", "raw") + "|" + air, reply =>
+            {
+                if (!reply.StartsWith("ok ainit")) { fail(reply.Substring(Math.Min(4, reply.Length))); return; }
+                rec.InitCamera = key;
+                if (air.Length > 0 && reply.EndsWith("air=no")) Toast("The second mic (" + air + ") did not open: this take uses the main mic alone", 8);
+                int level = VoiceProfile.Int(vp, "level", -1);
+                if (level >= 0) rec.Send("micvol " + level, r => ok()); else ok();
+            });
+        }
+
+        void TogglePodcast()
+        {
+            if (state != State.Idle) { Toast("Stop the take first"); return; }
+            cfg.Podcast = !cfg.Podcast;
+            ClosePreview();
+            rec.Send("release", null); rec.InitCamera = null;
+            if (cfg.Podcast && !cfg.Record) cfg.Record = true;
+            ApplyBlackout(); SaveSoon();
+            if (!cfg.Podcast) { Toast("Video mode: takes record the camera again"); return; }
+            var pvp = VoiceProfile.Load(appDir, cfg.Mic);
+            Toast(pvp != null ? "Podcast mode: audio only, using this mic's sound check" + (AirMic(pvp).Length > 0 ? ", blended with " + AirMic(pvp) : "")
+                : "Podcast mode: audio only. Press N for a sound check first (mic, level, voice settings)", 8);
+        }
+
+        SoundCheckWindow soundWin;
+        void OpenSoundCheck()
+        {
+            if (state != State.Idle) { Toast("Stop the take first"); return; }
+            if (soundWin != null) { soundWin.Activate(); return; }
+            string tts = FindTts();
+            if (tts == null) { Toast("The Python environment (tts) was not found: see READ ME, WHISPER ENVIRONMENT", 8); return; }
+            ClosePreview();
+            if (wf != null) wf.Listen(false);
+            soundWin = new SoundCheckWindow(appDir, System.IO.Path.Combine(tts, ".venv", "Scripts", "python.exe"), rec, cfg.Mic, mic =>
+            {
+                cfg.Mic = mic; rec.InitCamera = null; rec.Send("release", null);
+                if (!cfg.Podcast) { cfg.Podcast = true; cfg.Record = true; ApplyBlackout(); }
+                if (cfg.FollowMic.Length == 0 && wf != null) { StopVoice(); StartVoice(); }
+                SaveSoon();
+                string air = AirMic(VoiceProfile.Load(appDir, mic));
+                Toast("Sound check saved. Podcast mode is on: Space records audio on " + (mic.Length > 0 ? mic : "the Windows default mic") +
+                    (air.Length > 0 ? ", with " + air + " blended in for the top end" : ""), 8);
+            });
+            soundWin.Closed += (s, e) => { soundWin = null; rec.InitCamera = null; };
+            soundWin.Show();
+        }
 
         // Open the camera if needed and apply the locked exposure / white balance from Auto light.
         void EnsureCamera(Action ok, Action<string> fail)
@@ -1892,12 +2031,12 @@ namespace Prompter
             string stateText;
             switch (state)
             {
-                case State.Arming: stateText = "starting camera"; break;
+                case State.Arming: stateText = cfg.Podcast ? "starting mic" : "starting camera"; break;
                 case State.Countdown: stateText = recOn ? "REC  countdown" : "countdown"; break;
                 case State.Running: stateText = recOn ? "REC" : "reading"; break;
                 case State.Paused: stateText = recOn ? "REC  paused" : "paused"; break;
                 case State.Ending: stateText = "saving"; break;
-                default: stateText = cfg.Record ? "ready to record" : "recording off"; break;
+                default: stateText = cfg.Record ? (cfg.Podcast ? "PODCAST  ready" : "ready to record") : "recording off"; break;
             }
             statusLeft.Text = (take != null ? "Take " + take.Number + "  " : (takeCount > 0 ? "Take " + takeCount + "  " : "")) + stateText;
             statusMode.Text = cfg.Mode == "voice" ? "VOICE" : cfg.Mode == "speed" ? "SPEED " + cfg.Wpm : "MANUAL";
@@ -1998,7 +2137,12 @@ namespace Prompter
             {
                 string dir = TakesDir();
                 Directory.CreateDirectory(dir);
-                string file = System.IO.Path.Combine(dir, TakeBase() + "_take_" + take.Number.ToString("00") + ".mp4");
+                bool audio = cfg.Podcast;
+                string file = System.IO.Path.Combine(dir, TakeBase() + "_take_" + take.Number.ToString("00") + (audio ? ".wav" : ".mp4"));
+                if (audio)
+                {   // the voice settings travel with the takes: Make Podcast reads them from here
+                    try { string vpf = VoiceProfile.PathFor(appDir, cfg.Mic); if (File.Exists(vpf)) File.Copy(vpf, System.IO.Path.Combine(dir, "voice_profile.json"), true); } catch { }
+                }
                 rec.Send("start " + file, reply =>
                 {
                     if (take == null || state != State.Arming) { if (reply.StartsWith("ok")) rec.Send("stop", null); return; }
@@ -2013,7 +2157,13 @@ namespace Prompter
                     else { Toast("Recording failed: " + reply.Substring(Math.Min(4, reply.Length)), 8); state = State.Idle; take = null; }
                 });
             };
-            if (rec.InitCamera == CamKey()) startRec();
+            if (cfg.Podcast)
+            {
+                if (soundWin != null) soundWin.Close();
+                EnsureMic(() => { if (state == State.Arming) startRec(); },
+                    err => { Toast("Microphone failed: " + err, 10); state = State.Idle; take = null; });
+            }
+            else if (rec.InitCamera == CamKey()) startRec();
             else
             {
                 Toast("Starting camera...");
@@ -2053,7 +2203,7 @@ namespace Prompter
                     if (t.Bad && file != null && File.Exists(file))
                     {
                         string bad = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(file),
-                            System.IO.Path.GetFileNameWithoutExtension(file) + "_BAD.mp4");
+                            System.IO.Path.GetFileNameWithoutExtension(file) + "_BAD" + System.IO.Path.GetExtension(file));
                         try { File.Move(file, bad); file = bad; } catch { }
                     }
                     LogTake(t, file, length, readPct);
@@ -2083,10 +2233,10 @@ namespace Prompter
             // after a take: flag the last saved file
             string dir = TakesDir();
             if (!Directory.Exists(dir)) return;
-            var last = new DirectoryInfo(dir).GetFiles(TakeBase() + "_take_*.mp4").Where(f => !f.Name.EndsWith("_BAD.mp4"))
+            var last = new DirectoryInfo(dir).GetFiles(TakeBase() + "_take_*").Where(f => (f.Extension == ".mp4" || f.Extension == ".wav") && !f.Name.Contains("_BAD."))
                 .OrderByDescending(f => f.LastWriteTime).FirstOrDefault();
             if (last == null) { Toast("No take to mark"); return; }
-            string bad = System.IO.Path.Combine(dir, System.IO.Path.GetFileNameWithoutExtension(last.Name) + "_BAD.mp4");
+            string bad = System.IO.Path.Combine(dir, System.IO.Path.GetFileNameWithoutExtension(last.Name) + "_BAD" + last.Extension);
             try { File.Move(last.FullName, bad); Toast(last.Name + " marked BAD"); AppendLog(new[] { "", System.IO.Path.GetFileName(bad), DateTime.Now.ToString("s"), "", "", "", "BAD (marked after)", "" }); }
             catch (Exception ex) { Toast("Could not rename: " + ex.Message); }
         }
@@ -2391,7 +2541,7 @@ namespace Prompter
         readonly List<Window> blackouts = new List<Window>();
         string blackoutScreen;
         bool blackoutOn;
-        bool BlackoutWanted() { return cfg.Blackout || lookSnap || (cfg.BlackoutTakes && (state != State.Idle || lightWin != null)); }
+        bool BlackoutWanted() { return cfg.Blackout || lookSnap || (cfg.BlackoutTakes && ((state != State.Idle && !cfg.Podcast) || lightWin != null)); }   // audio-only takes need no dark screen
         bool lookSnap;                   // the Look window is taking a snapshot: show the screen exactly as during a take
 
         // The setup a light scan belongs to: the camera and the screens (with the 4K monitor attached it is the office).
@@ -2961,6 +3111,8 @@ namespace Prompter
                 case Key.A: if (lightWin != null && autoBtn != null && autoBtn.IsEnabled) autoBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); else handled = false; break;
                 case Key.T: OpenTakesFolder(); break;
                 case Key.G: OpenLook(); break;
+                case Key.D: TogglePodcast(); break;
+                case Key.N: OpenSoundCheck(); break;
                 case Key.F1: case Key.OemQuestion: ToggleHelp(); break;
                 case Key.H: WindowState = WindowState.Minimized; break;
                 case Key.F5: StartPause(); break;   // some clickers send F5 to start a show
