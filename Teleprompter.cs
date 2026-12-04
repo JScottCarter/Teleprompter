@@ -2988,6 +2988,7 @@ namespace Prompter
                 }, err => done("err " + err));
             };
             lookWin = new LookWindow(appDir, TakesDir(), blender, py, tts == null ? "" : System.IO.Path.Combine(tts, "hf-cache"), snap);
+            lookWin.SetStartStyle(cfg.LightStyle);
             lookWin.LiveChanged += on => { lookLive = on; };
             lookWin.Closed += (s, e) => { lookWin = null; lookLive = false; };
             lookWin.Show();
@@ -3298,7 +3299,11 @@ namespace Prompter
             var styleBox = new ComboBox { Width = 150, Margin = new Thickness(0, 0, 10, 0) };
             foreach (var st in LightStyle.All) styleBox.Items.Add(new ComboBoxItem { Content = st.Name, Tag = st.Id, ToolTip = st.About });
             styleBox.SelectedIndex = Math.Max(0, Array.FindIndex(LightStyle.All, st => st.Id == cfg.LightStyle));
-            styleBox.SelectionChanged += (s, e) => { cfg.LightStyle = (string)((ComboBoxItem)styleBox.SelectedItem).Tag; SaveSoon(); };
+            styleBox.SelectionChanged += (s, e) =>
+            {
+                cfg.LightStyle = (string)((ComboBoxItem)styleBox.SelectedItem).Tag; SaveSoon();
+                if (lookWin != null) lookWin.SetStartStyle(cfg.LightStyle);
+            };
             var sideBox = new ComboBox { Width = 170 };
             foreach (var kv in new[] { new[] { "auto", "Key: side the room lights" }, new[] { "left", "Key from your right" }, new[] { "right", "Key from your left" } })
                 sideBox.Items.Add(new ComboBoxItem { Content = kv[1], Tag = kv[0] });

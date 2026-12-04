@@ -117,9 +117,12 @@ OTHER KEYS
   and Takes (folder, countdown, length warning). Submenu titles show the current choice; on/off items show a tick.
 
 LOOK (G, between takes): grade a take like Lightroom
-  The easy way: press "Auto: fix the light and colour" at the top. It looks at the picture and sets Exposure,
-  Temperature and Tint only when the picture is too dark, burnt out or has a strong colour cast; a picture that
-  already looks right is left alone. "Before" compares, "Undo changes" takes it back, "Save look" keeps it.
+  The easy way: press the big "Auto" button at the top. It balances the plain picture (Exposure, Temperature and
+  Tint, only when it is clearly dark, burnt out or has a colour cast), then sets every slider to a starting look
+  and you adjust from there. "Starting look" under the button follows the style picked in the Light check
+  (Cinematic, Natural, Dramatic, Beauty, Even); pick another there to try it. Background blur is only set when it
+  is off, and the focus sliders are never touched. "Before" compares, "Undo changes" takes it back, "Save look"
+  keeps it.
   Opens on the newest take. Sliders: White balance, Tone (Exposure, Contrast, Highlights, Shadows, Whites, Blacks),
   Presence (Clarity, Vibrance, Saturation), Detail (Sharpening, Noise Reduction), Effects (Vignette) and Aperture
   (Background Blur, Focus Depth, Focus Falloff). The picture is drawn by Blender running in the background, so it

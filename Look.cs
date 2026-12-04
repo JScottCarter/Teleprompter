@@ -274,12 +274,27 @@ namespace Prompter
             right.Children.Add(buttons);
 
             // the easy way in: one button that sets brightness and colour, before any slider
-            autoBtn = new Button { Content = "Auto: fix the light and colour", Padding = new Thickness(10, 8, 10, 8), Margin = new Thickness(12, 12, 12, 0),
+            autoBtn = new Button { Content = AutoText(), Padding = new Thickness(10, 8, 10, 8), Margin = new Thickness(12, 12, 12, 0),
                 Background = Accent, Foreground = Brushes.Black, FontWeight = FontWeights.SemiBold, BorderThickness = new Thickness(0), Cursor = Cursors.Hand,
-                ToolTip = "Looks at this picture and sets Exposure, Temperature and Tint for you. Everything else in the look stays. \"Undo changes\" takes it back." };
+                ToolTip = "Balances the brightness and colour of this picture, then sets every slider to the starting look picked below. Background blur and focus stay. \"Undo changes\" takes it back." };
             autoBtn.Click += (s, e) => StartAuto();
             DockPanel.SetDock(autoBtn, Dock.Top); right.Children.Add(autoBtn);
-            var autoHint = new TextBlock { Text = "Start with Auto, then nudge a slider if you like. Double-click a slider to reset it.", Foreground = Dim, FontSize = 12,
+            var startRow = new Grid { Margin = new Thickness(12, 6, 12, 0) };
+            startRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            startRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var startLabel = new TextBlock { Text = "Starting look:", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            startBox = new ComboBox { ToolTip = "The look Auto starts from. It follows the style picked in the Light check; pick another here to try it." };
+            foreach (var st in LightStyle.All) startBox.Items.Add(new ComboBoxItem { Content = st.Name, Tag = st.Id, ToolTip = st.About });
+            startBox.SelectedIndex = Math.Max(0, Array.FindIndex(LightStyle.All, st => st.Id == startStyle));
+            startBox.SelectionChanged += (s, e) =>
+            {
+                var it = startBox.SelectedItem as ComboBoxItem; if (it == null) return;
+                startStyle = (string)it.Tag; if (autoStep == 0) autoBtn.Content = AutoText();
+            };
+            Grid.SetColumn(startLabel, 0); Grid.SetColumn(startBox, 1);
+            startRow.Children.Add(startLabel); startRow.Children.Add(startBox);
+            DockPanel.SetDock(startRow, Dock.Top); right.Children.Add(startRow);
+            var autoHint = new TextBlock { Text = "Auto gives the starting look; then nudge any slider. Double-click a slider to reset it.", Foreground = Dim, FontSize = 12,
                 TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 6, 12, 0) };
             DockPanel.SetDock(autoHint, Dock.Top); right.Children.Add(autoHint);
 
@@ -509,20 +524,85 @@ namespace Prompter
 
         // ---------------------------------------------------------- Auto: measure the graded picture, correct, repeat
         Button autoBtn; int autoStep; string autoWait;
+        ComboBox startBox; string startStyle = "cinematic"; string autoMsg = "";
+        const int AutoFinal = 99;                      // the last render, with the starting look on
+
+        // The starting look for each lighting style of the Light check. "Exposure" is added to the balanced exposure,
+        // "Warm" moves the balanced temperature (mireds, + = warmer); every other slider is set outright, and one
+        // that is not named goes to its default. Background blur is only set when it is off; focus is never touched.
+        static Dictionary<string, double> Recipe(params object[] kv)
+        {
+            var d = new Dictionary<string, double> { { "Sharpening", 40 }, { "Noise Reduction", 25 } };
+            for (int i = 0; i + 1 < kv.Length; i += 2) d[(string)kv[i]] = Convert.ToDouble(kv[i + 1], CultureInfo.InvariantCulture);
+            return d;
+        }
+        static readonly Dictionary<string, Dictionary<string, double>> StartLooks = new Dictionary<string, Dictionary<string, double>>
+        {
+            { "cinematic", Recipe("Warm", 11, "Exposure", 0.15, "Contrast", 45, "Highlights", -30, "Shadows", -15, "Whites", 10, "Blacks", -35,
+                "Clarity", 20, "Vibrance", 30, "Shadow Hue", 205, "Shadow Saturation", 30, "Highlight Hue", 38, "Highlight Saturation", 25, "Balance", 10,
+                "Vignette", -55, "Vignette Feather", 55, "Background Blur", 35) },
+            { "natural", Recipe("Contrast", 15, "Highlights", -15, "Shadows", 10, "Blacks", -10, "Clarity", 8, "Vibrance", 15, "Vignette", -15, "Background Blur", 15) },
+            { "dramatic", Recipe("Warm", 7, "Exposure", 0.1, "Contrast", 70, "Highlights", -45, "Shadows", -35, "Whites", 12, "Blacks", -55,
+                "Clarity", 35, "Vibrance", 5, "Saturation", -12, "Shadow Hue", 210, "Shadow Saturation", 35, "Highlight Saturation", 15,
+                "Vignette", -80, "Vignette Feather", 40, "Background Blur", 40) },
+            { "beauty", Recipe("Warm", 11, "Exposure", 0.4, "Contrast", 8, "Highlights", -30, "Shadows", 35, "Whites", 15, "Clarity", -20, "Vibrance", 25,
+                "Highlight Hue", 35, "Highlight Saturation", 18, "Sharpening", 20, "Noise Reduction", 45, "Vignette", -15, "Background Blur", 25) },
+            { "even", Recipe("Contrast", 8, "Highlights", -10, "Shadows", 10, "Blacks", -5, "Clarity", 5, "Vibrance", 10) },
+        };
+        static readonly string[] AutoKeeps = { "Background Blur", "Focus Depth", "Focus Falloff" };
+
+        string AutoText() { return "Auto: balance, then the " + LightStyle.Get(startStyle).Name + " look"; }
+
+        // The app tells the window which lighting style the Light check is on.
+        public void SetStartStyle(string id)
+        {
+            startStyle = LightStyle.Get(id).Id;
+            if (startBox != null) startBox.SelectedIndex = Math.Max(0, Array.FindIndex(LightStyle.All, st => st.Id == startStyle));
+            if (autoBtn != null && autoStep == 0) autoBtn.Content = AutoText();
+        }
 
         void StartAuto()
         {
             if (!ready) { SetStatus("Pick a take or the camera first."); return; }
             if (autoStep > 0) return;
             if (beforeBtn.IsChecked == true) beforeBtn.IsChecked = false;
-            autoStep = 1; autoLog = ""; autoBtn.IsEnabled = false; autoBtn.Content = "Looking at the picture...";
+            // Brightness and colour are measured on the plain picture: with a look's contrast, vignette and tints on,
+            // the measurement is of the look, and correcting that is what used to wreck the picture.
+            loading = true;
+            foreach (var c in LookControl.All) if (!AutoKeeps.Contains(c.Name)) sliders[c.Name].Value = c.Def;
+            loading = false;
+            if (!dirty) { dirty = true; saveBtn.Content = "Save look *"; }
+            autoStep = 1; autoLog = ""; autoBtn.IsEnabled = false; startBox.IsEnabled = false; autoBtn.Content = "Looking at the picture...";
             autoWait = RenderNow();
         }
 
         void EndAuto(string msg)
         {
-            autoStep = 0; autoBtn.IsEnabled = true; autoBtn.Content = "Auto: fix the light and colour";
+            autoStep = 0; autoBtn.IsEnabled = true; startBox.IsEnabled = true; autoBtn.Content = AutoText();
             SetStatus(msg);
+        }
+
+        // The picture is balanced: put the starting look on top of it and show it.
+        void ApplyStart()
+        {
+            var look = StartLooks.ContainsKey(startStyle) ? StartLooks[startStyle] : StartLooks["cinematic"];
+            double E = sliders["Exposure"].Value, T = sliders["Temperature"].Value;
+            loading = true;
+            foreach (var c in LookControl.All)
+            {
+                double v;
+                if (c.Name == "Exposure") v = E + (look.ContainsKey("Exposure") ? look["Exposure"] : 0);
+                else if (c.Name == "Temperature") v = 1e6 / Math.Max(100, 1e6 / T - (look.ContainsKey("Warm") ? look["Warm"] : 0));
+                else if (c.Name == "Tint") continue;
+                else if (c.Name == "Background Blur") { if (sliders[c.Name].Value > 0 || !look.ContainsKey(c.Name)) continue; v = look[c.Name]; }
+                else if (AutoKeeps.Contains(c.Name)) continue;
+                else v = look.ContainsKey(c.Name) ? look[c.Name] : c.Def;
+                sliders[c.Name].Value = Math.Max(c.Min, Math.Min(c.Max, v));
+            }
+            loading = false;
+            autoMsg = "Auto balanced the picture and set the " + LightStyle.Get(startStyle).Name + " look. Adjust any slider from here.  \"Before\" compares; \"Undo changes\" takes it back; \"Save look\" keeps it.";
+            autoStep = AutoFinal; autoBtn.Content = "Setting the look...";
+            autoWait = RenderNow();
         }
 
         static double Lin(double v) { return v <= 0.04045 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4); }
@@ -530,6 +610,7 @@ namespace Prompter
         // One round: how bright are the bright parts, and how warm / green are the mid tones of the middle of the picture?
         void AutoStep()
         {
+            if (autoStep == AutoFinal) { EndAuto(autoMsg); return; }
             var src = preview.Source as BitmapSource;
             if (src == null) { EndAuto("Auto could not read the picture."); return; }
             var bmp = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
@@ -554,25 +635,20 @@ namespace Prompter
             double rb = colour ? Math.Log(sr / Math.Max(1, sb)) : 0.3, gm = colour ? Math.Log(sg / Math.Sqrt(Math.Max(1, sr * sb))) : 0;
             if (autoStep == 1)
             {
-                fixE = p95 < 0.62 || med < 0.18 ? 1 : clip > 0.03 ? -1 : 0;
+                fixE = p95 < 0.52 || med < 0.14 ? 1 : clip > 0.03 ? -1 : 0;   // only a clearly dark picture is lifted: the look sets the mood
                 fixT = colour && (rb > 0.50 || rb < -0.05);
                 fixG = colour && Math.Abs(gm) > 0.12;
-                if (fixE == 0 && !fixT && !fixG) { EndAuto("Auto: the light and colour already look right, so nothing was changed."); return; }
+                if (fixE == 0 && !fixT && !fixG) { ApplyStart(); return; }
             }
             double dE = 0;
-            if (fixE > 0) { dE = Math.Log(Lin(0.74) / Math.Max(1e-4, Lin(p95)), 2); if (dE > 0 && med > 0.38) dE = 0; }
+            if (fixE > 0) { dE = Math.Log(Lin(0.66) / Math.Max(1e-4, Lin(p95)), 2); if (dE > 0 && med > 0.38) dE = 0; }
             else if (fixE < 0) dE = clip > 0.01 ? -0.3 : 0;
             dE = Math.Max(-1.0, Math.Min(1.0, dE)) * 0.8;
             // colour: mid tones a little warm (skin and wood are), green and magenta in balance
             double eT = fixT ? rb - 0.28 : 0, eG = fixG ? gm : 0;
             autoLog += string.Format(CultureInfo.InvariantCulture, "p95 {0:0.00} med {1:0.00} eT {2:0.000} eG {3:0.000} nm {4}/{5} | ", p95, med, eT, eG, nm, n);
             bool done = Math.Abs(dE) < 0.1 && Math.Abs(eT) < 0.05 && Math.Abs(eG) < 0.03;
-            if (done || autoStep > 8)
-            {
-                EndAuto("Auto set Exposure " + Fmt(LookControl.All[2], sliders["Exposure"].Value) + ", Temperature " + Math.Round(sliders["Temperature"].Value) +
-                    ", Tint " + Fmt(LookControl.All[1], sliders["Tint"].Value) + ".  \"Before\" compares; \"Undo changes\" takes it back; \"Save look\" keeps it.");
-                return;
-            }
+            if (done || autoStep > 8) { ApplyStart(); return; }
             double T = sliders["Temperature"].Value, tint = sliders["Tint"].Value, E = sliders["Exposure"].Value;
             // Temperature moves in mireds (1e6 / kelvin), the scale on which equal steps look equal. Measured on real takes:
             // one mired changes the red-to-blue balance by about 0.0046, one point of Tint the green balance by about 0.002.
