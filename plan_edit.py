@@ -88,9 +88,12 @@ if not script:
 words_json = os.path.join(work, "words.json")
 srt = os.path.join(out, base + ".srt")
 if not fresh(words_json) or not os.path.exists(srt):
+    from_speech = False
     if not os.path.exists(script):
-        sys.exit("PLAN no script at %s (give --script)" % script)
-    print("PLAN timing the script's words (Whisper)...", flush=True)
+        if a.script: sys.exit("PLAN no script at %s (give --script)" % script)
+        # a free take (no script was read): the captions come from what was said
+        script = os.path.join(out, base + "_transcript.txt"); from_speech = not os.path.exists(script)
+    print("PLAN writing down what you said (Whisper)..." if from_speech else "PLAN timing the script's words (Whisper)...", flush=True)
     tts = next((c for c in (os.environ.get("TELEPROMPTER_TTS", ""), os.path.join(HERE, "tts"), os.path.join(HERE, "..", "tts"),
                             os.path.join(HERE, "..", "Blender", "tts")) if c and os.path.exists(os.path.join(c, "hf-cache"))), None)
     env = dict(os.environ, HF_HUB_OFFLINE="1")
@@ -98,6 +101,7 @@ if not fresh(words_json) or not os.path.exists(srt):
     cmd = [sys.executable, os.path.join(HERE, "take_srt.py"), "--wav", os.path.join(work, "audio16k.wav"),
            "--script", script, "--out", srt, "--words-out", words_json]
     cmd += ["--start", str(a.start), "--end", str(a.end)] if a.start is not None and a.end is not None else ["--auto-trim"]
+    if from_speech: cmd += ["--from-speech"]
     run(cmd, env)
 wd = json.load(open(words_json, encoding="utf-8"))
 words = wd["words"]

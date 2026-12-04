@@ -168,21 +168,23 @@ namespace Prompter
         static readonly SolidColorBrush Cream = B(0xF4, 0xF2, 0xE9), Gold = B(0xF4, 0xD6, 0x6F), Coral = B(0xFC, 0x7B, 0x48),
             Dim = B(0x9A, 0xA4, 0xA2), Green = B(0x7B, 0xD3, 0x8A), Bars = B(0x4F, 0x6B, 0x69);
 
-        public event Action Again, Bad, Folder, Closed;
+        public event Action Again, Bad, Folder, Closed, MakeVideo;
+        public static string AudioTool;       // take_audio.ps1: pulls the sound out of a video take so it can be judged
         public string File { get; private set; }
         public bool IsOpen { get { return Visibility == Visibility.Visible; } }
         public WavStats Stats { get; private set; }
 
         readonly TextBlock title, verdict, time;
         readonly WaveView wave;
-        readonly Border playBtn, badBtn;
+        readonly System.Windows.Shapes.Rectangle videoBox; readonly VideoDrawing videoDraw; bool isVideo;
+        readonly Border playBtn, badBtn, videoBtn;
         readonly MediaPlayer player = new MediaPlayer();
         readonly DispatcherTimer tick;
         bool playing, opened; double seconds; int showId;
 
         public TakeReview()
         {
-            Background = new SolidColorBrush(Color.FromArgb(0xFD, 0x10, 0x14, 0x16));
+            Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x10, 0x14, 0x16));
             Visibility = Visibility.Collapsed;
             var ui = new FontFamily("Segoe UI"); var semi = new FontFamily("Segoe UI Semibold");
             var g = new Grid { Margin = new Thickness(14, 8, 14, 6) };
@@ -203,7 +205,25 @@ namespace Prompter
 
             wave = new WaveView { MaxHeight = 120, Ahead = Bars, Played = Cream, Head = Coral, Back = new SolidColorBrush(Color.FromArgb(0x30, 0x00, 0x00, 0x00)) };
             wave.Seek += f => PlayFrom(f);
-            Grid.SetRow(wave, 2); g.Children.Add(wave);
+            // a video take plays right here: the picture on top, the bar under it shows and sets the position
+            videoDraw = new VideoDrawing { Player = player, Rect = new Rect(0, 0, 16, 9) };
+            videoBox = new System.Windows.Shapes.Rectangle { Fill = new DrawingBrush(videoDraw) { Stretch = Stretch.Uniform }, Visibility = Visibility.Collapsed,
+                Cursor = Cursors.Hand, ToolTip = "Click to play or pause" };
+            videoBox.MouseLeftButtonDown += (s, e) => { e.Handled = true; };
+            videoBox.MouseLeftButtonUp += (s, e) => { e.Handled = true; TogglePlay(); };
+            var stage = new Grid();
+            stage.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            stage.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            Grid.SetRow(videoBox, 0); stage.Children.Add(videoBox);
+            Grid.SetRow(wave, 0); Grid.SetRowSpan(wave, 2); stage.Children.Add(wave);
+            Grid.SetRow(stage, 2); g.Children.Add(stage);
+            player.ScrubbingEnabled = true;
+            player.MediaOpened += (s, e) =>
+            {
+                if (player.NaturalVideoWidth > 0) videoDraw.Rect = new Rect(0, 0, player.NaturalVideoWidth, player.NaturalVideoHeight);
+                if (player.NaturalDuration.HasTimeSpan && (isVideo || seconds <= 0)) seconds = player.NaturalDuration.TimeSpan.TotalSeconds;
+                UpdateTime();
+            };
 
             var row = new WrapPanel { Margin = new Thickness(0, 7, 0, 0) };
             playBtn = Btn("▶  Play", Cream, "Play the take through your speakers or headphones", TogglePlay);
@@ -212,6 +232,8 @@ namespace Prompter
             row.Children.Add(Btn("↺  Record again", Coral, "Start a new take from the top", () => { Close(); if (Again != null) Again(); }));
             badBtn = Btn("✕  Bad take", Dim, "Rename the file with _BAD so it is left out later", () => { StopPlayer(); if (Bad != null) Bad(); });
             row.Children.Add(badBtn);
+            videoBtn = Btn("★  Make the video", Gold, "Cut, frame, grade and caption this take into a finished video", () => { StopPlayer(); if (MakeVideo != null) MakeVideo(); });
+            videoBtn.Visibility = Visibility.Collapsed; row.Children.Add(videoBtn);
             row.Children.Add(Btn("Folder", Dim, "Open the takes folder", () => { if (Folder != null) Folder(); }));
             Grid.SetRow(row, 3); g.Children.Add(row);
             Child = g;
@@ -245,13 +267,49 @@ namespace Prompter
             File = file; Stats = null; seconds = lengthSeconds; int id = ++showId;
             title.Text = heading; verdict.Foreground = Dim; wave.Env = new float[0]; wave.Progress = -1; wave.InvalidateVisual();
             bool wav = file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase);
+            isVideo = !wav;
+            string fn = System.IO.Path.GetFileName(file);       // a raw video take, not something already made from one
+            videoBtn.Visibility = isVideo && fn.Contains("_take_") && !fn.Contains("_16x9") && !fn.Contains("_9x16") && !fn.Contains("_graded") ? Visibility.Visible : Visibility.Collapsed;
+            videoBox.Visibility = isVideo ? Visibility.Visible : Visibility.Collapsed;
+            Grid.SetRow(wave, isVideo ? 1 : 0); Grid.SetRowSpan(wave, isVideo ? 1 : 2);
+            wave.Height = isVideo ? 10 : double.NaN; wave.Margin = new Thickness(0, isVideo ? 4 : 0, 0, 0);
             SetPlay(); UpdateTime();
             Visibility = Visibility.Visible;
-            if (!wav) { verdict.Text = "Video take. Play opens it in your video player."; return; }
-            verdict.Text = "Checking the sound...";
+            if (isVideo)
+            {   // open it paused, so the first picture shows
+                verdict.Text = "Video take. Press Play (or click the picture) to watch it here.";
+                if (EnsureOpen()) { player.Pause(); UpdateTime(); }
+                if (AudioTool == null || !System.IO.File.Exists(AudioTool)) return;
+                verdict.Text = "Video take. Checking the sound...";
+            }
+            else verdict.Text = "Checking the sound...";
+            bool video = isVideo;
             ThreadPool.QueueUserWorkItem(o =>
             {
-                var st = WavStats.Analyse(file, 1200);
+                string measure = file;
+                if (video)
+                {   // Windows pulls the sound out as a small WAV (take_audio.ps1), then it is judged like a podcast take
+                    measure = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_review_" + id + ".wav");
+                    string err = null;
+                    try
+                    {
+                        var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe",
+                            "-NoProfile -ExecutionPolicy Bypass -File \"" + AudioTool + "\" \"" + file + "\" \"" + measure + "\"")
+                            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+                        using (var p = System.Diagnostics.Process.Start(psi))
+                        {
+                            string outp = p.StandardOutput.ReadToEnd(); p.WaitForExit();
+                            if (!outp.TrimStart().StartsWith("ok")) err = outp.Trim();
+                        }
+                    }
+                    catch (Exception ex) { err = ex.Message; }
+                    if (err != null)
+                    {
+                        Dispatcher.BeginInvoke((Action)(() => { if (id == showId) verdict.Text = "Video take. Press Play (or click the picture) to watch it here."; }));
+                        return;
+                    }
+                }
+                var st = WavStats.Analyse(measure, 1200);
                 Dispatcher.BeginInvoke((Action)(() =>
                 {
                     if (id != showId) return;
@@ -294,11 +352,6 @@ namespace Prompter
         bool EnsureOpen()
         {
             if (File == null || !System.IO.File.Exists(File)) { verdict.Text = "The file is gone: " + (File ?? ""); return false; }
-            if (!File.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
-            {   // video: the player Windows already has shows the picture too
-                try { System.Diagnostics.Process.Start(File); } catch (Exception ex) { verdict.Text = "Could not open it: " + ex.Message; }
-                return false;
-            }
             if (!opened) { player.Open(new Uri(File)); opened = true; }
             return true;
         }

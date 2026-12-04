@@ -38,6 +38,8 @@ namespace Prompter
         public int Tail = 3;                  // seconds kept rolling after the last word / stop (the edit keeps 1 s of it)
         public bool Record = true;
         public bool Podcast = false;          // audio only: no camera, lossless WAV takes, no blackout or screen light (D)
+        public string PodcastMusic = "", PodcastBed = "";   // the builder window's last music choices
+        public int PodcastMusicAfter = 1, PodcastMusicUnder = 0;   // the piece plays after this part; it starts this many seconds early, quietly
         public bool ReviewTakes = true;       // after each take, show the review card (sound verdict, playback)
         public string Camera = "Samsung SlimFit Cam";
         public string Quality = "1080";
@@ -1044,6 +1046,7 @@ namespace Prompter
         {
             this.appDir = appDir;
             cfg = Settings.Load(appDir);
+            TakeReview.AudioTool = System.IO.Path.Combine(appDir, "take_audio.ps1");
             if (cfg.Tail < 3) cfg.Tail = 3;
             rec = new Recorder(Dispatcher, System.IO.Path.Combine(appDir, "recorder.ps1"));
 
@@ -1066,7 +1069,7 @@ namespace Prompter
             {
                 string start = !string.IsNullOrEmpty(scriptArg) ? scriptArg : cfg.LastScript;
                 if (!string.IsNullOrEmpty(start) && File.Exists(start)) LoadScriptFile(start, start == cfg.LastScript ? cfg.LastPos : 0);
-                else LoadText(WelcomeText, "");
+                // no script yet: the welcome screen (BuildWelcome) shows instead of sample text
                 if (!cfg.FirstRunDone) { ToggleCalibrate(); cfg.FirstRunDone = true; }
                 ApplyBlackout();
                 if (cfg.Mode == "voice") StartVoice();
@@ -1135,7 +1138,7 @@ namespace Prompter
 
             help = new TextBlock { FontFamily = new FontFamily("Segoe UI"), FontSize = 14, Foreground = Future, Margin = new Thickness(18, 10, 18, 6),
                 TextWrapping = TextWrapping.Wrap, Text = HelpText };
-            var helpBack = new Border { Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x10, 0x14, 0x16)), Child = new ScrollViewer {
+            var helpBack = new Border { Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x10, 0x14, 0x16)), Child = new ScrollViewer {
                 Content = help, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, Visibility = Visibility.Collapsed };
             help.Tag = helpBack;
             textArea.Children.Add(helpBack);
@@ -1154,6 +1157,7 @@ namespace Prompter
             review = new TakeReview();
             review.Again += Restart;
             review.Folder += OpenTakesFolder;
+            review.MakeVideo += () => MakeVideo(review.File);
             review.Bad += () =>
             {
                 string f = review.File;
@@ -1170,6 +1174,27 @@ namespace Prompter
                 catch (Exception ex) { Toast("Could not rename: " + ex.Message); }
             };
             textArea.Children.Add(review);
+
+            // nothing loaded yet: say what to do, with buttons
+            welcome = BuildWelcome();
+            textArea.Children.Add(welcome);
+
+            // a free take (no script): the time so far, large, and what to do
+            freeTime = new TextBlock { FontFamily = new FontFamily("Segoe UI Semibold"), FontSize = 44, Foreground = Future, TextAlignment = TextAlignment.Center };
+            freeBox = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+            freeBox.Children.Add(freeTime);
+            freeBox.Children.Add(new TextBlock { Text = "Just talk, and look at the lens above. Press Stop when you are done.", FontFamily = new FontFamily("Segoe UI"), FontSize = 15,
+                Foreground = Dim, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 2, 12, 0) });
+            textArea.Children.Add(freeBox);
+
+            // messages: a banner along the bottom of the text, so a long one wraps instead of being cut off in the bar
+            toastText = new TextBlock { FontFamily = new FontFamily("Segoe UI Semibold"), FontSize = 14, Foreground = Current, TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center };
+            toastBox = new Border { Child = toastText, Background = new SolidColorBrush(Color.FromArgb(0xF4, 0x1C, 0x26, 0x28)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x70, 0xF4, 0xD6, 0x6F)), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(14, 6, 14, 7), Margin = new Thickness(14, 0, 14, 8), HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Bottom, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+            textArea.Children.Add(toastBox);
 
             Grid.SetRow(textArea, 0); grid.Children.Add(textArea);
 
@@ -1197,6 +1222,13 @@ namespace Prompter
             DockPanel.SetDock(mainBtn, Dock.Right); DockPanel.SetDock(againBtn, Dock.Right);
             bar.Children.Add(recDot); bar.Children.Add(statusLeft); bar.Children.Add(micDot); bar.Children.Add(statusMode);
             bar.Children.Add(statusMid); bar.Children.Add(menuBtn); bar.Children.Add(mainBtn); bar.Children.Add(againBtn); bar.Children.Add(toast);
+            recDot.ToolTip = "Red and pulsing while a take is being recorded";
+            statusLeft.ToolTip = "What is happening right now";
+            micDot.ToolTip = "Lights up when the app hears your voice";
+            statusMode.ToolTip = "How the words move. VOICE follows your voice, SPEED scrolls steadily, MANUAL waits for your keys or clicker. Click to change.";
+            statusMode.Cursor = Cursors.Hand; statusMode.Background = Brushes.Transparent;
+            statusMode.MouseLeftButtonDown += (s, e) => { e.Handled = true; SetMode(cfg.Mode == "voice" ? "speed" : cfg.Mode == "speed" ? "manual" : "voice"); };
+            statusMid.ToolTip = "Time so far / how long the whole script will take, and how far through it you are";
             Grid.SetRow(bar, 1); grid.Children.Add(bar);
 
             Content = root;
@@ -1265,6 +1297,68 @@ namespace Prompter
         }
         Border mainBtn, againBtn;
         TakeReview review;
+        Border welcome, toastBox; TextBlock toastText, freeTime; StackPanel freeBox;
+
+        // The first thing a new user sees: no script yet, so three big ways to bring one in.
+        Border BuildWelcome()
+        {
+            var ui = new FontFamily("Segoe UI"); var semi = new FontFamily("Segoe UI Semibold");
+            var sp = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(16, 8, 16, 8) };
+            sp.Children.Add(new TextBlock { Text = "What would you like to say?", FontFamily = semi, FontSize = 22, Foreground = Future,
+                TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap });
+            sp.Children.Add(new TextBlock { Text = "Give me your words. I scroll them under the camera while you record, and follow your voice.", FontFamily = ui, FontSize = 14,
+                Foreground = Dim, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 12) });
+            var row = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Center };
+            row.Children.Add(BigButton("Open a script", "Pick a text file with what you want to say", OpenScript));
+            row.Children.Add(BigButton("Paste my words", "Uses the text you last copied", PasteScript));
+            row.Children.Add(BigButton("Write it here", "Type your words in a simple window", EditScript));
+            row.Children.Add(BigButton("Just talk, no script", "Starts recording now. Talk freely; press Stop when you are done.", () => { if (state == State.Idle) BeginTake(); }));
+            sp.Children.Add(row);
+            // video or podcast, said in words and one click to change
+            var kind = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 12, 0, 0) };
+            kind.Children.Add(new TextBlock { Text = "I am recording:", FontFamily = ui, FontSize = 13.5, Foreground = Dim, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+            welcomeVideo = KindPill("a video (camera and sound)", () => SetPodcast(false));
+            welcomePodcast = KindPill("a podcast (sound only)", () => SetPodcast(true));
+            kind.Children.Add(welcomeVideo); kind.Children.Add(welcomePodcast);
+            sp.Children.Add(kind);
+            sp.Children.Add(new TextBlock { Text = "Or drop a text file on this strip.  New here? Menu  \u2630  > How it works.", FontFamily = ui, FontSize = 12.5,
+                Foreground = Dim, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0) });
+            return new Border { Child = new ScrollViewer { Content = sp, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, Visibility = Visibility.Collapsed };
+        }
+
+        Border welcomeVideo, welcomePodcast;
+        Border KindPill(string label, Action click)
+        {
+            var t = new TextBlock { Text = label, FontFamily = new FontFamily("Segoe UI Semibold"), FontSize = 13 };
+            var b = new Border { Child = t, CornerRadius = new CornerRadius(9), Padding = new Thickness(11, 4, 11, 5), Margin = new Thickness(3, 0, 3, 0),
+                BorderThickness = new Thickness(1), Cursor = Cursors.Hand, Background = Brushes.Transparent };
+            b.MouseLeftButtonDown += (s, e) => { e.Handled = true; };
+            b.MouseLeftButtonUp += (s, e) => { e.Handled = true; click(); ShowKind(); };
+            return b;
+        }
+        void ShowKind()
+        {
+            if (welcomeVideo == null) return;
+            foreach (var p in new[] { welcomeVideo, welcomePodcast })
+            {
+                bool on = (p == welcomePodcast) == cfg.Podcast;
+                p.BorderBrush = on ? Current : Dim; ((TextBlock)p.Child).Foreground = on ? Current : Dim;
+                p.Background = on ? new SolidColorBrush(Color.FromArgb(0x22, 0xF4, 0xD6, 0x6F)) : Brushes.Transparent;
+            }
+        }
+
+        Border BigButton(string label, string tip, Action click)
+        {
+            var dark = new SolidColorBrush(Color.FromRgb(0x10, 0x14, 0x16));
+            var t = new TextBlock { Text = label, FontFamily = new FontFamily("Segoe UI Semibold"), FontSize = 15, Foreground = dark };
+            var b = new Border { Child = t, CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 8, 16, 9), Margin = new Thickness(5, 4, 5, 4),
+                Background = Coral, Cursor = Cursors.Hand, ToolTip = tip };
+            b.MouseEnter += (s, e) => { b.Background = Current; };
+            b.MouseLeave += (s, e) => { b.Background = Coral; };
+            b.MouseLeftButtonDown += (s, e) => { e.Handled = true; };
+            b.MouseLeftButtonUp += (s, e) => { e.Handled = true; click(); };
+            return b;
+        }
 
         void ShowReview(string file, int number, double length, bool bad)
         {
@@ -1286,24 +1380,38 @@ namespace Prompter
             ShowReview(last.FullName, n, 0, last.Name.Contains("_BAD."));
         }
 
-        // Make Podcast without dragging files: pick the takes (and music) in a file window, the build runs in its own window.
+        // Build the podcast in its own window (Builder.cs): tick takes, pick music, Build, then listen on the strip.
+        // Make the video in its own window (Builder.cs): pick a take, Make, then watch it on the strip.
+        VideoMaker videoWin;
+        void MakeVideo(string startTake)
+        {
+            if (state != State.Idle) { Toast("Stop the take first"); return; }
+            if (videoWin != null) { videoWin.Activate(); return; }
+            review.StopPlayer();
+            string tts = FindTts();
+            videoWin = new VideoMaker(appDir, TakesDir(), tts == null ? null : System.IO.Path.Combine(tts, ".venv", "Scripts", "python.exe"), FindBlender(), startTake, (mp4, heading) =>
+            {
+                if (((Border)help.Tag).Visibility == Visibility.Visible) ToggleHelp();
+                review.Show(mp4, heading, 0); Activate();
+            });
+            videoWin.Closed += (s, e) => { videoWin = null; };
+            videoWin.Show();
+        }
+
+        PodcastBuilder builderWin;
         void BuildPodcast()
         {
             if (state != State.Idle) { Toast("Stop the take first"); return; }
-            string bat = System.IO.Path.Combine(appDir, "Make Podcast.bat");
-            if (!File.Exists(bat)) { Toast("Make Podcast.bat is missing from " + appDir, 8); return; }
+            if (builderWin != null) { builderWin.Activate(); return; }
             review.StopPlayer();
-            var dlg = new Microsoft.Win32.OpenFileDialog { Multiselect = true, Filter = "Takes and music|*.wav;*.mp3;*.m4a;*.flac|All files|*.*",
-                Title = "Build the podcast: pick one take per part (hold Ctrl to pick several). A music... or bed... file can be picked too." };
-            string dir = TakesDir(); if (Directory.Exists(dir)) dlg.InitialDirectory = dir;
-            if (dlg.ShowDialog(this) != true || dlg.FileNames.Length == 0) return;
-            try
+            builderWin = new PodcastBuilder(appDir, TakesDir(), FindBlender(), cfg, SaveSoon, (wav, heading) =>
             {
-                Process.Start(new ProcessStartInfo { FileName = bat, Arguments = string.Join(" ", dlg.FileNames.Select(f => "\"" + f + "\"")), UseShellExecute = true,
-                    WorkingDirectory = appDir });
-                Toast("Building the podcast from " + dlg.FileNames.Length + " file" + (dlg.FileNames.Length == 1 ? "" : "s") + ": watch the black window", 8);
-            }
-            catch (Exception ex) { Toast("Could not start the build: " + ex.Message, 8); }
+                if (!File.Exists(wav)) { Toast("The podcast file is missing: " + wav, 8); return; }
+                if (((Border)help.Tag).Visibility == Visibility.Visible) ToggleHelp();
+                review.Show(wav, heading, 0); Activate();
+            });
+            builderWin.Closed += (s, e) => { builderWin = null; };
+            builderWin.Show();
         }
 
         Border Pill(string label, Brush color, Action click)
@@ -1326,29 +1434,34 @@ namespace Prompter
         }
 
         const string HelpText =
-            "KEYS  (Ctrl+Alt keys, F7-F10 and Ctrl+Up/Down work even when another app has focus)\n\n" +
-            "Space, Ctrl+Alt+R\tRecord a take (camera, countdown, text). During a take: pause / resume.\n" +
-            "Esc, Ctrl+Alt+S\tSTOP the take (keeps rolling 2 s, then saves). Or click Stop on the strip.\n" +
-            "Home, Ctrl+Alt+N\tStart over from the top as a NEW take (saves the current one).\n" +
-            "F8 / F10 / F9\tRecord / stop / start over (on this laptop you may need to hold Fn).\n" +
-            "Drag the strip\tMove it any time, also during a take. Drag an edge or the corner grip to resize it.\n" +
-            "B\t\tMark this take as bad (file gets _BAD).\n" +
-            "M, Ctrl+Alt+M\tDrop a marker (time is written to the take log).\n" +
-            "V\t\tFollow: voice > steady speed > manual.\n" +
-            "Up / Down\tSpeed mode: 5 words a minute slower/faster. Other modes: line back/forward.\n" +
-            "PgUp / PgDn\tSentence back / forward (presenter clickers send these). Left/Right too.\n" +
-            "Mouse wheel\tScroll. Ctrl+wheel or Ctrl +/-: text size.\n" +
-            "D\t\tMode: video, or podcast (audio only, WAV takes, no camera).     R  Practice: nothing is recorded.\n" +
-            "N\t\tSound check: best mic, level and voice settings.     P  Camera framing preview.\n" +
-            "O\t\tOpen script.   Ctrl+V  Paste script.   E  Edit script.\n" +
-            "F\t\tFocus mode on/off: one short phrase at a time right under the lens (eyes stay still).\n" +
-            "C\t\tPlace the strip under the camera.     X  Mirror text.\n" +
-            "F11\t\tClick-through on/off (mouse passes through the strip).\n" +
-            "K\t\tLight check: camera snapshot, face brightness, even light, hot spots and reflections.\n" +
-            "L\t\tKeep the screen black all the time (it already goes black during every take).\n" +
-            "T\t\tTakes folder.     Ctrl+Q  Quit.     F1 or ?  This help.\n\n" +
-            "Voice follow listens on the Windows default microphone. It only ever moves forward, ignores ad-libs and waits when you pause.\n" +
-            "Takes are saved next to the script in a 'takes' folder, with takes_log.csv (start of text, markers, bad flag).";
+            "HOW IT WORKS\n\n" +
+            "1.  Your words.  Menu > Script > Open or Paste, or drop a text file on the strip.\n" +
+            "2.  The strip.  Drag it right under your camera lens (menu > Screen > Place the strip). Drag an edge or the corner grip to resize it.\n" +
+            "3.  Sound check, once per microphone and room (menu > Sound). It picks the mic, the level and the voice settings for you.\n" +
+            "4.  Record.  Press the Record button. The words follow your voice, so read at your own pace. Press Stop when you are done.\n" +
+            "     No script? Press Record anyway and just talk.\n" +
+            "5.  Review.  A card shows whether the sound is good and plays the take back. Keep it, or record again.\n" +
+            "6.  Finish.  Menu > Takes > Build the podcast, or Make the video from a take. Both do the editing for you.\n\n" +
+            "Video or podcast?  Menu > Mode. Practice mode scrolls the words without recording.\n" +
+            "Everything is in the menu: the button with three lines at the bottom right, or right-click the strip.\n\n\n" +
+            "KEYS, if you like them  (the Ctrl+Alt keys and F8 to F10 work even when another app is in front)\n\n" +
+            "Space  or  Ctrl+Alt+R      Record. During a take: pause and resume.\n" +
+            "Esc  or  Ctrl+Alt+S      Stop and save.\n" +
+            "Home  or  Ctrl+Alt+N      Start over from the top as a new take.\n" +
+            "F8 / F10 / F9      Record / stop / start over.\n" +
+            "B      Mark the take as bad.        M      Drop a marker.\n" +
+            "V      How the words move: voice, steady speed, manual.\n" +
+            "Up / Down      Slower / faster in speed mode; a line back / forward otherwise.\n" +
+            "PgUp / PgDn      A sentence back / forward (clickers send these).\n" +
+            "Mouse wheel      Scroll.  With Ctrl: text size.\n" +
+            "Ctrl+Down / Ctrl+Up      Strip one line taller / shorter.\n" +
+            "D      Video or podcast.        R      Practice.\n" +
+            "N      Sound check.        P      Camera preview.        K      Light check.\n" +
+            "O      Open a script.        Ctrl+V      Paste one.        E      Edit it.\n" +
+            "F      Focus: one phrase at a time under the lens.        X      Mirror.\n" +
+            "C      Place the strip under the camera.        F11      Click-through.\n" +
+            "L      Keep the screen black.        T      Takes folder.        Ctrl+Q      Quit.\n\n" +
+            "Takes are saved next to the script in a 'takes' folder, with a log (takes_log.csv).";
 
         // The menu: the take on top, then what you are making (Mode), then one submenu per thing you set up.
         // Submenu titles show the current choice, and every on/off item shows a tick.
@@ -1474,7 +1587,8 @@ namespace Prompter
             var takes = new MenuItem { Header = "Takes" };
             takes.Items.Add(item("Review the last take: play it, check its sound", "", ReviewLast));
             takes.Items.Add(tick("Show that review after every take", "", () => cfg.ReviewTakes, () => { cfg.ReviewTakes = !cfg.ReviewTakes; SaveSoon(); }));
-            takes.Items.Add(item("Build the podcast from takes...", "", BuildPodcast));
+            takes.Items.Add(item("Build the podcast...", "", BuildPodcast));
+            takes.Items.Add(item("Make the video from a take...", "", () => MakeVideo(null)));
             takes.Items.Add(new Separator());
             takes.Items.Add(item("Open the takes folder", "T", OpenTakesFolder));
             takes.Items.Add(item("Mark the take as bad", "B", MarkBad));
@@ -1499,7 +1613,7 @@ namespace Prompter
             m.Items.Add(takes);
             m.Items.Add(new Separator());
 
-            m.Items.Add(item("Keys", "F1", ToggleHelp));
+            m.Items.Add(item("How it works, and the keys", "F1", ToggleHelp));
             m.Items.Add(item("Quit", "Ctrl+Q", Close));
             foreach (var r in refresh) r();
             return m;
@@ -2173,15 +2287,29 @@ namespace Prompter
             statusMid.Text = (elapsed > 0 ? FormatTime(elapsed) + "  /  " : "") + "~" + FormatTime(total) +
                 "   " + (int)Math.Round(100 * Math.Min(pos, n) / n) + "%";
             statusMid.Foreground = cfg.TargetSeconds > 0 && total > cfg.TargetSeconds ? Coral : Dim;
+            bool free = words.Count == 0 && (state == State.Running || state == State.Paused || state == State.Ending);
+            if (free)
+            {
+                statusMid.Text = FormatTime(elapsed); statusMid.Foreground = Dim;
+                freeTime.Text = (state == State.Paused ? "paused  " : recOn ? "●  " : "") + FormatTime(elapsed);
+                freeTime.Foreground = recOn && state != State.Paused ? Coral : Future;
+            }
+            else if (words.Count == 0) statusMid.Text = "";
+            if (free != (freeBox.Visibility == Visibility.Visible)) freeBox.Visibility = free ? Visibility.Visible : Visibility.Collapsed;
 
-            if (now > toastUntil) toast.Text = "";
+            if (now > toastUntil && toastBox.Visibility == Visibility.Visible) toastBox.Visibility = Visibility.Collapsed;
+            bool empty = words.Count == 0 && state == State.Idle && !review.IsOpen && calibBox.Visibility != Visibility.Visible
+                && ((Border)help.Tag).Visibility != Visibility.Visible;
+            if (empty != (welcome.Visibility == Visibility.Visible)) { welcome.Visibility = empty ? Visibility.Visible : Visibility.Collapsed; if (empty) ShowKind(); }
         }
 
         static string FormatTime(double s) { s = Math.Max(0, s); return ((int)s / 60) + ":" + ((int)s % 60).ToString("00"); }
 
         void Toast(string msg, double seconds = 4)
         {
-            toast.Text = msg;
+            if (toastBox == null) return;
+            toastText.Text = msg ?? "";
+            toastBox.Visibility = toastText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             toastUntil = clock.Elapsed.TotalSeconds + seconds;
         }
 
@@ -2244,7 +2372,7 @@ namespace Prompter
 
         void BeginTake()
         {
-            if (words.Count == 0) { Toast("Load a script first (O, drop a file, or Ctrl+V)"); return; }
+            // no script: a free take. You just talk; the strip shows the time and Stop ends it.
             if (pos >= words.Count) pos = 0;
             review.Close();
             takeCount = NextTakeNumber();
@@ -2295,7 +2423,7 @@ namespace Prompter
 
         void StartCountdown()
         {
-            if (cfg.Mode == "voice" && !VoiceOn()) StartVoice();
+            if (cfg.Mode == "voice" && !VoiceOn() && words.Count > 0) StartVoice();
             hyp.Clear();
             state = State.Countdown;
             countdownEnd = clock.Elapsed.TotalSeconds + cfg.LeadIn;
@@ -2374,6 +2502,7 @@ namespace Prompter
 
         string TakeBase()
         {
+            if (words.Count == 0) return "talk";       // a free take, no script
             if (string.IsNullOrEmpty(scriptPath)) return "take";
             string n = System.IO.Path.GetFileNameWithoutExtension(scriptPath);
             if (n.Equals("script", StringComparison.OrdinalIgnoreCase))

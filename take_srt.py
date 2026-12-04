@@ -19,6 +19,8 @@ ap.add_argument("--start", type=float, default=0.0)
 ap.add_argument("--end", type=float, default=0.0)
 ap.add_argument("--fix", action="append", default=[])
 ap.add_argument("--max-chars", type=int, default=42)
+ap.add_argument("--from-speech", action="store_true",
+                help="no script (a free take): write down what was said and save it as --script")
 ap.add_argument("--words-out", help="also write every script word with its take time (JSON) for plan_edit.py")
 ap.add_argument("--auto-trim", action="store_true",
                 help="start --lead before the first word and end --hold after the last (prints TRIM <start> <end>)")
@@ -26,7 +28,7 @@ ap.add_argument("--lead", type=float, default=1.0)
 ap.add_argument("--hold", type=float, default=1.0)
 a = ap.parse_args()
 
-text = open(a.script, encoding="utf-8").read()
+text = "" if a.from_speech else open(a.script, encoding="utf-8").read()
 text = re.sub(r"\{[^}]*\}|//|\[[^\]]*\]", " ", text)
 text = re.sub(r"\s+", " ", text).strip()
 for f in a.fix:
@@ -56,6 +58,11 @@ asr = pipeline("automatic-speech-recognition", model="openai/whisper-small.en",
                device=0 if torch.cuda.is_available() else -1, chunk_length_s=25)
 chunks = asr({"raw": x, "sampling_rate": sr}, return_timestamps="word")["chunks"]
 heard = [(c["text"].strip(), c["timestamp"][0], c["timestamp"][1]) for c in chunks]
+if a.from_speech:
+    # a free take: the script is what Whisper heard. Saved so it can be corrected by hand and the edit run again.
+    text = re.sub(r"\s+", " ", " ".join(h[0] for h in heard)).strip()
+    open(a.script, "w", encoding="utf-8").write(text + "\n")
+    words = text.split(" ")
 
 # speech onset: Whisper stretches the first word back to 0, so clamp it to where the voice really starts
 win = sr // 50

@@ -273,6 +273,16 @@ namespace Prompter
             buttons.Children.Add(videoBtn);
             right.Children.Add(buttons);
 
+            // the easy way in: one button that sets brightness and colour, before any slider
+            autoBtn = new Button { Content = "Auto: fix the light and colour", Padding = new Thickness(10, 8, 10, 8), Margin = new Thickness(12, 12, 12, 0),
+                Background = Accent, Foreground = Brushes.Black, FontWeight = FontWeights.SemiBold, BorderThickness = new Thickness(0), Cursor = Cursors.Hand,
+                ToolTip = "Looks at this picture and sets Exposure, Temperature and Tint for you. Everything else in the look stays. \"Undo changes\" takes it back." };
+            autoBtn.Click += (s, e) => StartAuto();
+            DockPanel.SetDock(autoBtn, Dock.Top); right.Children.Add(autoBtn);
+            var autoHint = new TextBlock { Text = "Start with Auto, then nudge a slider if you like. Double-click a slider to reset it.", Foreground = Dim, FontSize = 12,
+                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 6, 12, 0) };
+            DockPanel.SetDock(autoHint, Dock.Top); right.Children.Add(autoHint);
+
             var list = new StackPanel { Margin = new Thickness(12, 6, 12, 6) };
             string group = null;
             foreach (var c in LookControl.All)
@@ -484,6 +494,7 @@ namespace Prompter
                 else if (l.StartsWith("OK "))
                 {
                     ShowImage(l.Substring(3).Trim());
+                    if (autoStep > 0 && l.Substring(3).Trim() == autoWait) { AutoStep(); return; }
                     if (camMode)
                         SetStatus("Camera, " + DateTime.Now.ToString("HH:mm:ss") + (beforeBtn.IsChecked == true ? "  (before)" : "") +
                             (camDepth == null ? (camDepthJob != null ? "   Finding depth for the background blur..." : "") : ""));
@@ -496,9 +507,95 @@ namespace Prompter
             }));
         }
 
-        void Render()
+        // ---------------------------------------------------------- Auto: measure the graded picture, correct, repeat
+        Button autoBtn; int autoStep; string autoWait;
+
+        void StartAuto()
         {
-            if (!ready || loading) return;
+            if (!ready) { SetStatus("Pick a take or the camera first."); return; }
+            if (autoStep > 0) return;
+            if (beforeBtn.IsChecked == true) beforeBtn.IsChecked = false;
+            autoStep = 1; autoLog = ""; autoBtn.IsEnabled = false; autoBtn.Content = "Looking at the picture...";
+            autoWait = RenderNow();
+        }
+
+        void EndAuto(string msg)
+        {
+            autoStep = 0; autoBtn.IsEnabled = true; autoBtn.Content = "Auto: fix the light and colour";
+            SetStatus(msg);
+        }
+
+        static double Lin(double v) { return v <= 0.04045 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4); }
+
+        // One round: how bright are the bright parts, and how warm / green are the mid tones of the middle of the picture?
+        void AutoStep()
+        {
+            var src = preview.Source as BitmapSource;
+            if (src == null) { EndAuto("Auto could not read the picture."); return; }
+            var bmp = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
+            int w = bmp.PixelWidth, h = bmp.PixelHeight, stride = w * 4; var px = new byte[stride * h]; bmp.CopyPixels(px, stride, 0);
+            var hist = new int[256]; int n = 0; double sr = 0, sg = 0, sb = 0; int nm = 0;
+            int x0 = w / 5, x1 = w - w / 5, y0 = h / 8, y1 = h - h / 8, step = Math.Max(1, w / 320);
+            for (int y = y0; y < y1; y += step)
+                for (int x = x0; x < x1; x += step)
+                {
+                    int i = y * stride + x * 4; double b = px[i], g = px[i + 1], r = px[i + 2];
+                    double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    hist[(int)Math.Min(255, lum)]++; n++;
+                    if (lum > 55 && lum < 215 && Math.Max(r, Math.Max(g, b)) < 250) { sr += r; sg += g; sb += b; nm++; }
+                }
+            if (n == 0) { EndAuto("Auto could not read the picture."); return; }
+            Func<double, double> pct = q => { int acc = 0, want = (int)(n * q); for (int k = 0; k < 256; k++) { acc += hist[k]; if (acc >= want) return k / 255.0; } return 1; };
+            double p95 = pct(0.95), med = pct(0.5);
+            // Step 1 decides what is actually wrong, so a picture that already looks right is left alone:
+            // too dark or burnt out, a strong orange / blue cast, a strong green / magenta cast.
+            double clip = 0; for (int k = 250; k < 256; k++) clip += hist[k]; clip /= n;
+            bool colour = nm > n / 50;
+            double rb = colour ? Math.Log(sr / Math.Max(1, sb)) : 0.3, gm = colour ? Math.Log(sg / Math.Sqrt(Math.Max(1, sr * sb))) : 0;
+            if (autoStep == 1)
+            {
+                fixE = p95 < 0.62 || med < 0.18 ? 1 : clip > 0.03 ? -1 : 0;
+                fixT = colour && (rb > 0.50 || rb < -0.05);
+                fixG = colour && Math.Abs(gm) > 0.12;
+                if (fixE == 0 && !fixT && !fixG) { EndAuto("Auto: the light and colour already look right, so nothing was changed."); return; }
+            }
+            double dE = 0;
+            if (fixE > 0) { dE = Math.Log(Lin(0.74) / Math.Max(1e-4, Lin(p95)), 2); if (dE > 0 && med > 0.38) dE = 0; }
+            else if (fixE < 0) dE = clip > 0.01 ? -0.3 : 0;
+            dE = Math.Max(-1.0, Math.Min(1.0, dE)) * 0.8;
+            // colour: mid tones a little warm (skin and wood are), green and magenta in balance
+            double eT = fixT ? rb - 0.28 : 0, eG = fixG ? gm : 0;
+            autoLog += string.Format(CultureInfo.InvariantCulture, "p95 {0:0.00} med {1:0.00} eT {2:0.000} eG {3:0.000} nm {4}/{5} | ", p95, med, eT, eG, nm, n);
+            bool done = Math.Abs(dE) < 0.1 && Math.Abs(eT) < 0.05 && Math.Abs(eG) < 0.03;
+            if (done || autoStep > 8)
+            {
+                EndAuto("Auto set Exposure " + Fmt(LookControl.All[2], sliders["Exposure"].Value) + ", Temperature " + Math.Round(sliders["Temperature"].Value) +
+                    ", Tint " + Fmt(LookControl.All[1], sliders["Tint"].Value) + ".  \"Before\" compares; \"Undo changes\" takes it back; \"Save look\" keeps it.");
+                return;
+            }
+            double T = sliders["Temperature"].Value, tint = sliders["Tint"].Value, E = sliders["Exposure"].Value;
+            // Temperature moves in mireds (1e6 / kelvin), the scale on which equal steps look equal. Measured on real takes:
+            // one mired changes the red-to-blue balance by about 0.0046, one point of Tint the green balance by about 0.002.
+            double mired = 1e6 / T + Math.Max(-60, Math.Min(60, eT * 150));
+            double newT = 1e6 / Math.Max(100, Math.Min(400, mired));
+            double dTint = Math.Max(-15, Math.Min(15, -eG * 350));
+            if (!colour) { newT = T; dTint = 0; }
+            loading = true;
+            sliders["Exposure"].Value = Math.Max(-2, Math.Min(2, E + dE));
+            sliders["Temperature"].Value = newT;
+            sliders["Tint"].Value = Math.Max(-60, Math.Min(60, tint + dTint));
+            loading = false;
+            if (!dirty) { dirty = true; saveBtn.Content = "Save look *"; }
+            autoStep++; autoBtn.Content = "Adjusting (" + (autoStep - 1) + ")...";
+            autoWait = RenderNow();
+        }
+        string autoLog = ""; int fixE; bool fixT, fixG;
+
+        void Render() { RenderNow(); }
+
+        string RenderNow()
+        {
+            if (!ready || loading) return null;
             outN = (outN + 1) % 4;    // rotate files so the picture being shown is never the one being written
             string outp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_look_" + outN + ".jpg");
             var js = new JavaScriptSerializer();
@@ -506,6 +603,7 @@ namespace Prompter
             string json = "{\"look\": " + LookJson() + extra + ", \"t\": " + (camMode ? "0" : timeSlider.Value.ToString("0.00", CultureInfo.InvariantCulture)) +
                 ", \"before\": " + (beforeBtn.IsChecked == true ? "true" : "false") + ", \"out\": " + new JavaScriptSerializer().Serialize(outp) + "}";
             server.Request(json);
+            return outp;
         }
 
         void ShowImage(string path)

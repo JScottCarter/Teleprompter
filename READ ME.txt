@@ -26,6 +26,12 @@ RECORD A TAKE
   drawn as a waveform, and Play (click the waveform to play from that point). Keep goes back to the script,
   Record again starts a new take, Bad take renames the file with _BAD. Any time: menu > Takes > Review the last
   take. Switch the card off in menu > Takes > Show that review after every take.
+  Video takes play in the card too, and get the same sound verdict: take_audio.ps1 has Windows pull the sound out
+  of the mp4 (about a second), then it is measured like a podcast take.
+  A video take plays right on the card too (click the picture or Play; the bar under it sets the position).
+  With no script loaded the strip shows a welcome screen with Open, Paste and Write buttons. Messages appear as a
+  banner over the bottom of the text. Menu > How it works is a six-step guide; the keys are listed under it.
+  In the bottom bar, click VOICE / SPEED / MANUAL to change how the words move; hover anything for what it means.
 
 WHERE THE TAKES GO
   Next to the script, in a "takes" folder: <name>_take_01.mp4, _take_02.mp4 ... (never overwritten).
@@ -81,6 +87,9 @@ OTHER KEYS
   and Takes (folder, countdown, length warning). Submenu titles show the current choice; on/off items show a tick.
 
 LOOK (G, between takes): grade a take like Lightroom
+  The easy way: press "Auto: fix the light and colour" at the top. It looks at the picture and sets Exposure,
+  Temperature and Tint only when the picture is too dark, burnt out or has a strong colour cast; a picture that
+  already looks right is left alone. "Before" compares, "Undo changes" takes it back, "Save look" keeps it.
   Opens on the newest take. Sliders: White balance, Tone (Exposure, Contrast, Highlights, Shadows, Whites, Blacks),
   Presence (Clarity, Vibrance, Saturation), Detail (Sharpening, Noise Reduction), Effects (Vignette) and Aperture
   (Background Blur, Focus Depth, Focus Falloff). The picture is drawn by Blender running in the background, so it
@@ -118,6 +127,8 @@ FILES
   voice_clean.py    EQ, "air" and room tone for band-limited mics (--profile: a sound check's settings instead)
   Podcast.cs        the Sound check window (N)     sound_check.py  compares the mics and chooses the settings
   Review.cs         the take review card (sound verdict, waveform, playback)
+  Builder.cs        the Build the podcast window and the Make the video window
+  take_audio.ps1    pulls the sound out of a video take so the card can judge it
   voice_chain.py    measures a voice and applies a profile: low cut, noise reduction, tone, de-esser, compressor, air
   voice\            sound check results, one per mic (local, not in git)
   voice_blend.py    blends a second mic's top end into a podcast take
@@ -156,7 +167,19 @@ AUDACITY (hand edits after a take; Claude can drive it)
   Mark what you want gone with labels (select, Ctrl+B) and ask Claude to cut the labelled parts, or just say the times.
   Audacity 4 has no scripting pipe yet, so it cannot be driven this way; keep it for your own use.
 
-FIRST-PASS EDIT (Edit Take.bat)
+FIRST-PASS EDIT (menu > Takes > Make the video from a take, or Edit Take.bat)
+  In the app: menu > Takes > Make the video from a take... (or the "Make the video" button on a video take's review
+  card). Pick the take, tick wide (16:9), tall (9:16) or both, and whether to use your look, press Make the video.
+  It shows each step in plain words, then: Watch the wide one / the tall one (on the strip's review card) and Open
+  its folder. A take that already has a video offers Watch straight away. Same steps as the .bat below.
+
+JUST TALK (no script)
+  With no script loaded, Record (or "Just talk, no script" on the welcome screen) starts a free take: the strip
+  shows the time and "press Stop when you are done". Takes are named talk_take_NN in Documents\Teleprompter\takes.
+  Make the video works on them too: with no script, the captions are what Whisper heard, saved as
+  edit\<take>_transcript.txt. Correct that file by hand and make the video again to fix a caption.
+  The welcome screen also has "I am recording: a video / a podcast", the same switch as menu > Mode.
+
   Drag a take (or several) onto Edit Take.bat. In the "edit" folder beside the takes folder you get:
     <take>_16x9.mp4 + <take>_16x9.srt   YouTube (upload the .srt as subtitles)
     <take>_9x16.mp4                     Shorts, Reels, TikTok (captions burned in, above the app's buttons)
@@ -206,7 +229,13 @@ PODCAST (audio only)
   the voice), --bed-parts 1 (only under those parts). The voice without music is podcast\_build\podcast_voice_only.wav.
   Music is mixed to mono. Only use music you have the right to use.
   Record each segment as its own script (name them ..._part1.txt, ..._part2.txt) so a stumble only costs that part.
-  Or without dragging: menu > Takes > "Build the podcast from takes...", pick the takes (and music) in the file window.
+  In the app: menu > Takes > Build the podcast... opens a window (Builder.cs). Tick one take per part (the newest
+  of each script is ticked, arrows change the order), choose the music and where it plays (it can come in quietly
+  under your voice 30, 60 or 90 s before you stop), press Build. It shows each step, then: Listen to it (plays on
+  the strip's review card), Open its folder, What was trimmed. The music choices are remembered.
+  Each take in the list has a play button and a sound mark (good sound, quiet, too loud in places, silent); a
+  silent take is never ticked for you. To cut off a false start: play the take, and press "Start here" when the
+  real start comes ("From the top" undoes it).
   Pick the best take of each part and drag them all onto "Make Podcast.bat". It trims each take to the first and last
   word (skipping the countdown), joins them with a short pause, cleans the voice, sets -16 LUFS and writes
   podcast.wav + podcast.mp3 in a "podcast" folder beside the takes. The last line shows the length vs 7-9 minutes.

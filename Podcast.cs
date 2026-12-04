@@ -299,7 +299,23 @@ namespace Prompter
             int level = VoiceProfile.Int(result, "level", 100); bool again = result.ContainsKey("again") && Convert.ToBoolean(result["again"]);
             levelMic = mic; levelNext = level;
             var sb = new StringBuilder();
-            sb.AppendLine("USE:  " + mic + ",  " + (mode == "raw" ? "Windows voice processing OFF" : "Windows voice processing on") + ",  mic level " + level);
+            // the short answer first, in plain words; the measurements follow for anyone who wants them
+            int pickN = VoiceProfile.Int(result, "pick", -1); double pickSnr = -1;
+            foreach (var co in List(result["candidates"]))
+            {
+                var c = co as Dictionary<string, object>;
+                if (c != null && VoiceProfile.Int(c, "n", 0) == pickN) pickSnr = Num(c["snr"], -1);
+            }
+            var adv = List(result["advice"]).ToList();
+            sb.AppendLine("IN SHORT");
+            sb.AppendLine("  Best microphone here:  " + (mic.Length > 0 ? mic : "the Windows default mic") + ".");
+            if (pickSnr >= 0) sb.AppendLine("  Background noise:  " + (pickSnr >= 40 ? "very low. Good." : pickSnr >= 30 ? "low. Good." : pickSnr >= 20 ? "noticeable. A quieter spot or sitting closer would help."
+                : "high. Find a quieter spot or sit closer to the mic, then read again."));
+            sb.AppendLine(adv.Count > 0 ? "  Worth knowing:  " + adv[0] : "  Nothing to fix at the mic or in the room.");
+            sb.AppendLine("  Next:  press a style below to hear yourself, pick the one you like, then press Use these settings.");
+            sb.AppendLine();
+            sb.AppendLine("THE DETAILS");
+            sb.AppendLine("USE:  " + mic + ",  "+ (mode == "raw" ? "Windows voice processing OFF" : "Windows voice processing on") + ",  mic level " + level);
             sb.AppendLine();
             sb.AppendLine("WHAT I HEARD");
             int pick = VoiceProfile.Int(result, "pick", -1);

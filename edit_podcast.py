@@ -24,7 +24,7 @@ blender.exe -b --factory-startup -P edit_podcast.py -- --seg <take1.mp4> --seg "
            under the last 2 s of the fade. --music-db is its loudness against the voice (-2 = a touch quieter).
            --music-under-at 158.1: the piece starts there instead (seconds in the finished voice, see <name>_pauses.txt
            or _build/<name>_voice_only.wav), quietly under the voice at --music-under-db (-22), and swells to full
-           when the segment ends.
+           when the segment ends. --music-under-last 60: the same, starting 60 s before the segment ends.
 --bed      music under the voice, looped, --bed-db below the voice (-24 is quiet, -18 is present), with 2 s fades at
            the ends of each segment. --bed-parts 1,3 = only under those segments (default: all).
            With --sort (drag and drop) a dropped file named music*.* is the --music piece and bed*.* the --bed.
@@ -37,6 +37,8 @@ import bpy, os, sys, wave, argparse, math, subprocess
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+try: sys.stdout.reconfigure(line_buffering=True)      # the app's Build window shows each step as it happens
+except Exception: pass
 FS = 48000
 
 
@@ -170,7 +172,8 @@ ap.add_argument("--no-blend", action="store_true")
 ap.add_argument("--music"); ap.add_argument("--music-after", type=int, default=1)
 ap.add_argument("--music-start", type=float, default=0.0); ap.add_argument("--music-len", type=float, default=120.0)
 ap.add_argument("--music-db", type=float, default=-2.0)
-ap.add_argument("--music-under-at", type=float); ap.add_argument("--music-under-db", type=float, default=-22.0)
+ap.add_argument("--music-under-at", type=float); ap.add_argument("--music-under-last", type=float)
+ap.add_argument("--_pad", help=argparse.SUPPRESS); ap.add_argument("--music-under-db", type=float, default=-22.0)
 ap.add_argument("--bed"); ap.add_argument("--bed-db", type=float, default=-24.0); ap.add_argument("--bed-parts", default="")
 ap.add_argument("--target", default="7-9")
 ap.add_argument("--sort", action="store_true", help="order --seg files by file name (for drag-and-drop)")
@@ -337,6 +340,8 @@ if a.music or a.bed:
             under = 0
             if a.music_under_at is not None and k:
                 under = min(max(0, len(before) - int(a.music_under_at * FS)), len(m) - int(10 * FS))
+            elif a.music_under_last and k:      # the same, counted back from the end of the segment
+                under = max(0, min(int(a.music_under_last * FS), len(before), len(m) - int(10 * FS)))
             fi, fo = int((1.5 if under > 0 else 1.0) * FS), int(4.0 * FS)
             m[:fi] *= np.linspace(0, 1, fi); m[len(m) - fo:] *= np.linspace(1, 0, fo)
             lead = int(0.4 * FS) if k else 0
