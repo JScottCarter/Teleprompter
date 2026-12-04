@@ -529,7 +529,8 @@ namespace Prompter
 
         // The starting look for each lighting style of the Light check. "Exposure" is added to the balanced exposure,
         // "Warm" moves the balanced temperature (mireds, + = warmer); every other slider is set outright, and one
-        // that is not named goes to its default. Background blur is only set when it is off; focus is never touched.
+        // that is not named goes to its default. Background blur and focus are never touched: with blur on, a depth map
+        // that lags the camera softens the face, and that made the starting look read as hazy.
         static Dictionary<string, double> Recipe(params object[] kv)
         {
             var d = new Dictionary<string, double> { { "Sharpening", 40 }, { "Noise Reduction", 25 } };
@@ -538,15 +539,15 @@ namespace Prompter
         }
         static readonly Dictionary<string, Dictionary<string, double>> StartLooks = new Dictionary<string, Dictionary<string, double>>
         {
-            { "cinematic", Recipe("Warm", 11, "Exposure", 0.15, "Contrast", 45, "Highlights", -30, "Shadows", -15, "Whites", 10, "Blacks", -35,
-                "Clarity", 20, "Vibrance", 30, "Shadow Hue", 205, "Shadow Saturation", 30, "Highlight Hue", 38, "Highlight Saturation", 25, "Balance", 10,
-                "Vignette", -55, "Vignette Feather", 55, "Background Blur", 35) },
-            { "natural", Recipe("Contrast", 15, "Highlights", -15, "Shadows", 10, "Blacks", -10, "Clarity", 8, "Vibrance", 15, "Vignette", -15, "Background Blur", 15) },
-            { "dramatic", Recipe("Warm", 7, "Exposure", 0.1, "Contrast", 70, "Highlights", -45, "Shadows", -35, "Whites", 12, "Blacks", -55,
-                "Clarity", 35, "Vibrance", 5, "Saturation", -12, "Shadow Hue", 210, "Shadow Saturation", 35, "Highlight Saturation", 15,
-                "Vignette", -80, "Vignette Feather", 40, "Background Blur", 40) },
+            { "cinematic", Recipe("Warm", 11, "Exposure", 0.15, "Contrast", 65, "Highlights", -30, "Shadows", -15, "Whites", 15, "Blacks", -45,
+                "Clarity", 20, "Vibrance", 40, "Shadow Hue", 205, "Shadow Saturation", 30, "Highlight Hue", 38, "Highlight Saturation", 25, "Balance", 10,
+                "Vignette", -55, "Vignette Feather", 55) },
+            { "natural", Recipe("Contrast", 15, "Highlights", -15, "Shadows", 10, "Blacks", -10, "Clarity", 8, "Vibrance", 15, "Vignette", -15) },
+            { "dramatic", Recipe("Warm", 7, "Exposure", -0.1, "Contrast", 100, "Highlights", -30, "Shadows", -55, "Whites", 12, "Blacks", -70,
+                "Clarity", 30, "Vibrance", 30, "Shadow Hue", 210, "Shadow Saturation", 30, "Highlight Saturation", 25,
+                "Vignette", -85, "Vignette Feather", 40) },
             { "beauty", Recipe("Warm", 11, "Exposure", 0.4, "Contrast", 8, "Highlights", -30, "Shadows", 35, "Whites", 15, "Clarity", -20, "Vibrance", 25,
-                "Highlight Hue", 35, "Highlight Saturation", 18, "Sharpening", 20, "Noise Reduction", 45, "Vignette", -15, "Background Blur", 25) },
+                "Highlight Hue", 35, "Highlight Saturation", 18, "Sharpening", 20, "Noise Reduction", 45, "Vignette", -15) },
             { "even", Recipe("Contrast", 8, "Highlights", -10, "Shadows", 10, "Blacks", -5, "Clarity", 5, "Vibrance", 10) },
         };
         static readonly string[] AutoKeeps = { "Background Blur", "Focus Depth", "Focus Falloff" };
@@ -594,7 +595,6 @@ namespace Prompter
                 if (c.Name == "Exposure") v = E + (look.ContainsKey("Exposure") ? look["Exposure"] : 0);
                 else if (c.Name == "Temperature") v = 1e6 / Math.Max(100, 1e6 / T - (look.ContainsKey("Warm") ? look["Warm"] : 0));
                 else if (c.Name == "Tint") continue;
-                else if (c.Name == "Background Blur") { if (sliders[c.Name].Value > 0 || !look.ContainsKey(c.Name)) continue; v = look[c.Name]; }
                 else if (AutoKeeps.Contains(c.Name)) continue;
                 else v = look.ContainsKey(c.Name) ? look[c.Name] : c.Def;
                 sliders[c.Name].Value = Math.Max(c.Min, Math.Min(c.Max, v));
