@@ -92,7 +92,9 @@ def new_time(t):
 
 
 # ---- possible misspeaks (listed, never cut)
-norm = lambda s: re.sub(r"[^a-z0-9']", "", s.lower())
+import unicodedata
+plain = lambda s: "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+norm = lambda s: re.sub(r"[^a-z0-9']", "", plain(s).lower())
 ws = [(t, norm(w)) for t, w in words if norm(w)]
 flags = []
 i = 0
@@ -102,7 +104,7 @@ while i < len(ws):
         flags.append((ws[i][0], 'said twice: "%s"' % " ".join(w for _, w in ws[i:i + hit]))); i += 2 * hit
     else: i += 1
 if a.script and os.path.exists(a.script):
-    sc = [norm(w) for w in re.sub(r"\[[^\]]*\]", " ", open(a.script, encoding="utf-8").read()).split()]
+    sc = [norm(w) for w in re.sub(r"\[[^\]]*\]", " ", re.sub(r"\{[^}]*\}|//|-", " ", open(a.script, encoding="utf-8-sig").read())).split()]
     sc = [w for w in sc if w]
     sm = difflib.SequenceMatcher(None, sc, [w for _, w in ws], autojunk=False)
     for op, i1, i2, j1, j2 in sm.get_opcodes():

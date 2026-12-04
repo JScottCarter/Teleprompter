@@ -3,7 +3,7 @@
 blender.exe -b --factory-startup -P edit_podcast.py -- --seg <take1.mp4> --seg "<take2.mp4>@3.5-140.2" [...]
     [--out <folder>] [--name <base>] [--lufs -16] [--gap 0.6] [--clean] [--profile voice.json] [--target 7-9]
     [--no-trim] [--script script.txt] [--no-blend]
-    [--music song.mp3 --music-after 1 --music-start 0 --music-len 120 --music-db -2]
+    [--music song.mp3 --music-after 1 --music-start 0 --music-len 120 --music-db -2 --music-under-at 158.1 --music-under-db -22]
     [--bed bed.mp3 --bed-db -24 --bed-parts 1,3]
 
 --seg      one recorded segment, in playback order. Plain path = auto-trim to the first and last word
@@ -22,6 +22,9 @@ blender.exe -b --factory-startup -P edit_podcast.py -- --seg <take1.mp4> --seg "
 --music    a piece the listener hears on its own: --music-len seconds of it from --music-start, placed after segment
            --music-after (0 = before the first). It fades in over 1 s and out over 4 s, and the next segment comes in
            under the last 2 s of the fade. --music-db is its loudness against the voice (-2 = a touch quieter).
+           --music-under-at 158.1: the piece starts there instead (seconds in the finished voice, see <name>_pauses.txt
+           or _build/<name>_voice_only.wav), quietly under the voice at --music-under-db (-22), and swells to full
+           when the segment ends.
 --bed      music under the voice, looped, --bed-db below the voice (-24 is quiet, -18 is present), with 2 s fades at
            the ends of each segment. --bed-parts 1,3 = only under those segments (default: all).
            With --sort (drag and drop) a dropped file named music*.* is the --music piece and bed*.* the --bed.
@@ -167,6 +170,7 @@ ap.add_argument("--no-blend", action="store_true")
 ap.add_argument("--music"); ap.add_argument("--music-after", type=int, default=1)
 ap.add_argument("--music-start", type=float, default=0.0); ap.add_argument("--music-len", type=float, default=120.0)
 ap.add_argument("--music-db", type=float, default=-2.0)
+ap.add_argument("--music-under-at", type=float); ap.add_argument("--music-under-db", type=float, default=-22.0)
 ap.add_argument("--bed"); ap.add_argument("--bed-db", type=float, default=-24.0); ap.add_argument("--bed-parts", default="")
 ap.add_argument("--target", default="7-9")
 ap.add_argument("--sort", action="store_true", help="order --seg files by file name (for drag-and-drop)")
@@ -326,17 +330,27 @@ if a.music or a.bed:
             print("MUSIC skipped: under 6 s of %s from %.0f s" % (os.path.basename(a.music), a.music_start))
         else:
             m = fit(m, a.music_db)
-            fi, fo = int(1.0 * FS), int(4.0 * FS)
-            m[:fi] *= np.linspace(0, 1, fi); m[len(m) - fo:] *= np.linspace(1, 0, fo)
             k = min(max(a.music_after, 0), len(parts))
             before = np.concatenate(parts[:k]) if k else np.zeros(0)
             after = np.concatenate(parts[k:]) if k < len(parts) else np.zeros(0)
+            # --music-under-at: the piece starts early, quietly under the voice, and swells to full when the voice stops
+            under = 0
+            if a.music_under_at is not None and k:
+                under = min(max(0, len(before) - int(a.music_under_at * FS)), len(m) - int(10 * FS))
+            fi, fo = int((1.5 if under > 0 else 1.0) * FS), int(4.0 * FS)
+            m[:fi] *= np.linspace(0, 1, fi); m[len(m) - fo:] *= np.linspace(1, 0, fo)
             lead = int(0.4 * FS) if k else 0
+            if under > 0:
+                q = 10 ** ((a.music_under_db - a.music_db) / 20); hold = under + int(0.2 * FS); sw = int(1.5 * FS)
+                m[:hold] *= q; m[hold:hold + sw] *= q ** np.linspace(1, 0, sw)
+                lead = -under
             over = int(2.0 * FS) if len(after) else 0       # the voice returns under the end of the fade
             out = np.zeros(len(before) + lead + len(m) + len(after) - over)
             out[:len(before)] = before
             s0 = len(before) + lead; out[s0:s0 + len(m)] += m
             s1 = s0 + len(m) - over; out[s1:s1 + len(after)] += after
+            if under > 0: print("MUSIC under the voice (%.0f dB below it) from %d:%04.1f, full after segment %d at %d:%04.1f, %.0f s at full" % (
+                -a.music_under_db, (s0 / FS) // 60, (s0 / FS) % 60, k, (len(before) / FS) // 60, (len(before) / FS) % 60, (len(m) - under) / FS))
             print("MUSIC %s  %.0f s from %.0f s, at %d:%04.1f after segment %d" % (os.path.basename(a.music), len(m) / FS, a.music_start, (s0 / FS) // 60, (s0 / FS) % 60, k))
     y = limit(out, FS)
     write_wav(master, y)
