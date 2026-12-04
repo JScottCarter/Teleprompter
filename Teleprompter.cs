@@ -1507,7 +1507,9 @@ namespace Prompter
 
         void SetPodcast(bool on) { if (cfg.Podcast != on) TogglePodcast(); }
 
-        string CamKey() { return cfg.Camera + "|" + cfg.Quality + "|" + cfg.Mic; }
+        // What the recorder is asked to open for a video take. The last part is the sound check's choice for this mic
+        // ("raw" = Windows' own noise suppression and level pumping off), empty when the mic has no sound check.
+        string CamKey() { return cfg.Camera + "|" + cfg.Quality + "|" + cfg.Mic + "|" + VoiceProfile.Str(VoiceProfile.Load(appDir, cfg.Mic), "mode", ""); }
 
         // ---------------------------------------------------------- podcast mode (audio only)
         // The mic alone, opened the way the last sound check found best for it (Windows processing on or off, mic level).
@@ -1580,12 +1582,13 @@ namespace Prompter
             soundWin = new SoundCheckWindow(appDir, System.IO.Path.Combine(tts, ".venv", "Scripts", "python.exe"), rec, cfg.Mic, mic =>
             {
                 cfg.Mic = mic; rec.InitCamera = null; rec.Send("release", null);
-                if (!cfg.Podcast) { cfg.Podcast = true; cfg.Record = true; ApplyBlackout(); }
                 if (cfg.FollowMic.Length == 0 && wf != null) { StopVoice(); StartVoice(); }
                 SaveSoon();
                 string air = AirMic(VoiceProfile.Load(appDir, mic));
-                Toast("Sound check saved. Podcast mode is on: Space records audio on " + (mic.Length > 0 ? mic : "the Windows default mic") +
-                    (air.Length > 0 ? ", with " + air + " blended in for the top end" : ""), 8);
+                string on = mic.Length > 0 ? mic : "the Windows default mic";
+                if (!cfg.Record) Toast("Sound check saved for " + on + ". Practice mode is on, so nothing is recorded: pick Video or Podcast in the Mode menu.", 10);
+                else if (cfg.Podcast) Toast("Sound check saved. Podcast takes record audio on " + on + (air.Length > 0 ? ", with " + air + " blended in for the top end" : ""), 8);
+                else Toast("Sound check saved. Video takes now use " + on + " with its checked level and settings", 8);
             });
             soundWin.Closed += (s, e) => { soundWin = null; rec.InitCamera = null; };
             soundWin.Show();
@@ -1599,8 +1602,11 @@ namespace Prompter
             if (rec.InitCamera == key) { apply(); return; }
             rec.Send("init " + key, reply =>
             {
-                if (reply.StartsWith("ok init")) { rec.InitCamera = key; apply(); }
-                else fail(reply.Substring(Math.Min(4, reply.Length)));
+                if (!reply.StartsWith("ok init")) { fail(reply.Substring(Math.Min(4, reply.Length))); return; }
+                rec.InitCamera = key;
+                // video takes use the sound check too: the level it chose for this mic (put back when the camera is released)
+                int level = VoiceProfile.Int(VoiceProfile.Load(appDir, cfg.Mic), "level", -1);
+                if (level >= 0) rec.Send("micvol " + level, r => apply()); else apply();
             });
         }
 
@@ -2254,8 +2260,7 @@ namespace Prompter
                 Directory.CreateDirectory(dir);
                 bool audio = cfg.Podcast;
                 string file = System.IO.Path.Combine(dir, TakeBase() + "_take_" + take.Number.ToString("00") + (audio ? ".wav" : ".mp4"));
-                if (audio)
-                {   // the voice settings travel with the takes: Make Podcast reads them from here
+                {   // the voice settings travel with the takes: Make Podcast and Edit Take read them from here
                     try { string vpf = VoiceProfile.PathFor(appDir, cfg.Mic); if (File.Exists(vpf)) File.Copy(vpf, System.IO.Path.Combine(dir, "voice_profile.json"), true); } catch { }
                 }
                 rec.Send("start " + file, reply =>
@@ -2666,7 +2671,7 @@ namespace Prompter
         // The setup a light scan belongs to: the camera and the screens (with the 4K monitor attached it is the office).
         string Where()
         {
-            return CamKey() + "|" + string.Join(";", System.Windows.Forms.Screen.AllScreens.Select(sc => sc.Bounds.Width + "x" + sc.Bounds.Height).OrderBy(x => x));
+            return cfg.Camera + "|" + cfg.Quality + "|" + cfg.Mic + "|" + string.Join(";", System.Windows.Forms.Screen.AllScreens.Select(sc => sc.Bounds.Width + "x" + sc.Bounds.Height).OrderBy(x => x));
         }
         void FollowBlackout() { if (blackouts.Count > 0 && !cfg.BlackoutAll && hwnd != IntPtr.Zero && MyScreen().DeviceName != blackoutScreen) ApplyBlackout(); }
         const int WS_EX_TRANSPARENT = 0x20, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x8000000, WS_EX_TOOLWINDOW = 0x80;

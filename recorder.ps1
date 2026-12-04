@@ -83,7 +83,7 @@ while ($true) {
             'mics' { $reply = 'mics ' + ((Get-Mics | ForEach-Object Name) -join '|') }
             'init' {
                 Release-Cam
-                $name, $q, $micName = $arg -split '\|'
+                $name, $q, $micName, $proc = $arg -split '\|'
                 if ($q) { $quality = $q }
                 $cams = @(Get-Cams)
                 if ($cams.Count -eq 0) { throw 'no camera found' }
@@ -97,9 +97,15 @@ while ($true) {
                     $mic = Find-Mic $micName
                     if ($mic) { $s.AudioDeviceId = $mic.Id; $micLabel = $mic.Name }
                 }
-                $mc = New-Object Windows.Media.Capture.MediaCapture
-                Wait-Act ($mc.InitializeAsync($s))
-                $reply = "ok init $($cam.Name) + $micLabel"
+                # 'raw' (from the sound check) asks Windows to skip its own noise suppression and level pumping, as in podcast mode
+                $isRaw = 'no'
+                foreach ($try in $(if ($proc -eq 'raw') { 'raw', 'default' } else { , 'default' })) {
+                    $s.AudioProcessing = if ($try -eq 'raw') { [Windows.Media.AudioProcessing]::Raw } else { [Windows.Media.AudioProcessing]::Default }
+                    $mc = New-Object Windows.Media.Capture.MediaCapture
+                    try { Wait-Act ($mc.InitializeAsync($s)); if ($try -eq 'raw') { $isRaw = 'yes' }; break }
+                    catch { $mc.Dispose(); $mc = $null; if ($try -eq 'default') { throw } }   # this mic or camera has no raw mode
+                }
+                $reply = "ok init $($cam.Name) + $micLabel raw=$isRaw"
             }
             'ainit' {
                 # podcast mode: the mic alone. 'raw' asks Windows to skip its own noise suppression and level pumping.

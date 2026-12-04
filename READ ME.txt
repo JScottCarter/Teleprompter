@@ -183,6 +183,9 @@ PODCAST (audio only)
   Podcast mode (D): takes record the mic only, as lossless <script>_take_NN.wav, opened the way the sound check found
   best. No camera, no blackout, no screen light. The mic level is put back when the mic is released.
   The settings are saved per mic in voice\ and copied beside the takes as voice_profile.json; Make Podcast uses them.
+  Video takes use the sound check too: the same mic opens with the checked level and, when the check chose it,
+  with Windows' own processing off (raw). Saving a sound check keeps the mode you are in (video or podcast).
+  edit_take.py --clean uses voice_profile.json beside the take for the voice settings.
   Make Podcast also tightens the pauses: 0.65 s after a sentence, 0.40 s after a comma, 0.20 s for a hesitation
   inside a phrase. It only shortens, and it cuts from the middle of a pause so the room tone stays. podcast_pauses.txt
   lists every cut and any possible misspeak (a word said twice; with --script, words that differ from the script).

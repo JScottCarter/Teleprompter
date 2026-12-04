@@ -217,7 +217,8 @@ if a.clean:
     tts = find_tts()
     py = os.path.join(tts, ".venv", "Scripts", "python.exe") if tts else "python"
     cleaned = os.path.join(build, name + "_voice_clean.wav")
-    r = subprocess.run([py, os.path.join(HERE, "voice_clean.py"), voice, cleaned, "--lufs", str(a.lufs)],
+    prof = os.path.join(os.path.dirname(take), "voice_profile.json")      # the Sound check's settings for the mic of these takes
+    r = subprocess.run([py, os.path.join(HERE, "voice_clean.py"), voice, cleaned, "--lufs", str(a.lufs)] + (["--profile", prof] if os.path.exists(prof) else []),
                        capture_output=True, text=True)
     print("EDIT " + (r.stdout.strip() or r.stderr.strip()[-300:]))
     if r.returncode == 0:
