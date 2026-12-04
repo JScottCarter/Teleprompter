@@ -42,6 +42,8 @@ namespace Prompter
         public int PodcastMusicAfter = 1, PodcastMusicUnder = 0;   // the piece plays after this part; it starts this many seconds early, quietly
         public bool ReviewTakes = true;       // after each take, show the review card (sound verdict, playback)
         public string Camera = "Samsung SlimFit Cam";
+        public string[] KnownMics = { };      // every mic seen so far, for the same reason as KnownCameras
+        public string[] KnownCameras = { "Samsung SlimFit Cam" };   // every camera seen so far: an unplugged one is listed as "not connected"
         public string Quality = "1080";
         public string Mic = "";               // recording mic; empty = Windows default
         public string FollowMic = "";         // voice-follow mic; empty = same as the recording mic
@@ -1032,7 +1034,9 @@ namespace Prompter
         ScaleTransform mirror = new ScaleTransform(1, 1);
         double toastUntil;
         bool clickThrough;
-        Window preview; Image previewImg; DispatcherTimer previewTimer;
+        Window preview; Image previewImg; DispatcherTimer previewTimer, camListTimer; TextBlock previewLabel, welcomeCam;
+        Window micWin; MicCapture micMeter; volatile float micPeak; TextBlock welcomeMic; string micWarned;
+        string usedCamera;             // the camera the recorder really opened (another one when the chosen one is unplugged)
         FontFamily font;
 
         static readonly SolidColorBrush Future = Freeze(Color.FromRgb(0xF4, 0xF2, 0xE9));
@@ -1320,6 +1324,16 @@ namespace Prompter
             welcomeVideo = KindPill("a video (camera and sound)", () => SetPodcast(false));
             welcomePodcast = KindPill("a podcast (sound only)", () => SetPodcast(true));
             kind.Children.Add(welcomeVideo); kind.Children.Add(welcomePodcast);
+            welcomeCam = new TextBlock { FontFamily = ui, FontSize = 13, Foreground = Dim, Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(12, 0, 0, 0), TextDecorations = TextDecorations.Underline, ToolTip = "Choose the camera and see its picture" };
+            welcomeCam.MouseLeftButtonDown += (s, e) => { e.Handled = true; };
+            welcomeCam.MouseLeftButtonUp += (s, e) => { e.Handled = true; if (preview == null) TogglePreview(); };
+            kind.Children.Add(welcomeCam);
+            welcomeMic = new TextBlock { FontFamily = ui, FontSize = 13, Foreground = Dim, Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(12, 0, 0, 0), TextDecorations = TextDecorations.Underline, ToolTip = "Choose the microphone and see what it hears" };
+            welcomeMic.MouseLeftButtonDown += (s, e) => { e.Handled = true; };
+            welcomeMic.MouseLeftButtonUp += (s, e) => { e.Handled = true; OpenMicWindow(); };
+            kind.Children.Add(welcomeMic);
             sp.Children.Add(kind);
             sp.Children.Add(new TextBlock { Text = "Or drop a text file on this strip.  New here? Menu  \u2630  > How it works.", FontFamily = ui, FontSize = 12.5,
                 Foreground = Dim, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0) });
@@ -1339,6 +1353,10 @@ namespace Prompter
         void ShowKind()
         {
             if (welcomeVideo == null) return;
+            welcomeCam.Text = "Camera: " + cfg.Camera + "  (change)";
+            welcomeCam.Visibility = cfg.Podcast ? Visibility.Collapsed : Visibility.Visible;
+            string mn = MicLabel(cfg.Mic);
+            welcomeMic.Text = "Mic: " + (mn.Length > 36 ? mn.Substring(0, 34) + "..." : mn) + "  (change)";
             foreach (var p in new[] { welcomeVideo, welcomePodcast })
             {
                 bool on = (p == welcomePodcast) == cfg.Podcast;
@@ -1547,6 +1565,7 @@ namespace Prompter
 
             // ---- sound, picture, screen
             var sound = new MenuItem { Header = "Sound" };
+            sound.Items.Add(item("Choose the microphone and see its level...", "", OpenMicWindow));
             sound.Items.Add(item("Sound check (best mic, level, voice settings)...", "N", OpenSoundCheck));
             var micMenu = lazy("Microphone", FillMicMenu);
             refresh.Add(() => { micMenu.Header = "Microphone:  " + (cfg.Mic.Length == 0 ? "Windows default" : cfg.Mic); });
@@ -1564,7 +1583,7 @@ namespace Prompter
             var camMenu = lazy("Camera", FillCameraMenu);
             refresh.Add(() => { camMenu.Header = "Camera:  " + cfg.Camera + ", " + cfg.Quality + "p"; });
             picture.Items.Add(camMenu);
-            picture.Items.Add(item("Framing preview", "P", TogglePreview));
+            picture.Items.Add(item("Choose the camera and check the framing...", "P", TogglePreview));
             picture.Items.Add(new Separator());
             picture.Items.Add(item("Light check and Auto light...", "K", LightCheck));
             picture.Items.Add(tick("Light my face with the screen during takes", "", () => cfg.ScreenLight, ToggleScreenLight));
@@ -1718,55 +1737,212 @@ namespace Prompter
             {
                 if (!reply.StartsWith("ok init")) { fail(reply.Substring(Math.Min(4, reply.Length))); return; }
                 rec.InitCamera = key;
+                string used = reply.Length > 8 ? reply.Substring(8) : "";
+                int plus = used.IndexOf(" + "); if (plus > 0) used = used.Substring(0, plus);
+                if (used.Length > 0 && used != cfg.Camera && used != usedCamera) Toast("\"" + cfg.Camera + "\" is not connected. Using " + used + " instead.", 8);
+                usedCamera = used;
+                string micPart = plus > 0 ? reply.Substring(8 + plus + 3) : "";
+                if (cfg.Mic.Length > 0 && micPart.StartsWith("Windows default mic") && micWarned != cfg.Mic)
+                { micWarned = cfg.Mic; Toast("\"" + cfg.Mic + "\" is not connected. Recording with the Windows default mic instead.", 8); }
                 // video takes use the sound check too: the level it chose for this mic (put back when the camera is released)
                 int level = VoiceProfile.Int(VoiceProfile.Load(appDir, cfg.Mic), "level", -1);
                 if (level >= 0) rec.Send("micvol " + level, r => apply()); else apply();
             });
         }
 
+        // The mics connected right now; every mic ever seen is remembered, like the cameras.
+        void WithMics(Action<List<string>> got)
+        {
+            rec.Send("mics", reply =>
+            {
+                var on = new List<string>();
+                if (reply.StartsWith("mics ")) on.AddRange(reply.Substring(5).Split('|').Where(x => x.Length > 0));
+                var known = new List<string>(cfg.KnownMics ?? new string[0]);
+                bool grew = false;
+                foreach (string n in on) if (!known.Contains(n)) { known.Add(n); grew = true; }
+                if (grew) { cfg.KnownMics = known.ToArray(); SaveSoon(); }
+                got(on);
+            });
+        }
+        List<string> MissingMics(List<string> on) { return new[] { cfg.Mic }.Concat(cfg.KnownMics ?? new string[0]).Where(x => x.Length > 0 && !on.Contains(x)).Distinct().ToList(); }
+        static string MicLabel(string n) { return string.IsNullOrEmpty(n) ? "Windows default" : n; }
+
+        // Switch the recording mic. The microphone window opens so its level is seen, not just announced.
+        void SetMic(string n)
+        {
+            if (cfg.Mic.Length > 0 && !(cfg.KnownMics ?? new string[0]).Contains(cfg.Mic)) cfg.KnownMics = (cfg.KnownMics ?? new string[0]).Concat(new[] { cfg.Mic }).ToArray();
+            cfg.Mic = n; micWarned = null; SaveSoon(); ShowKind();
+            ReopenCamera();
+            if (cfg.FollowMic.Length == 0 && wf != null) { StopVoice(); StartVoice(); }
+            if (micWin == null && state == State.Idle) OpenMicWindow();
+            else if (micWin == null) Toast("Recording mic: " + MicLabel(n));
+        }
+
+        void CloseMicWindow() { if (micWin != null) micWin.Close(); }
+
+        // The mic is chosen here, beside a live level bar: pick one, talk, and see that it hears you.
+        void OpenMicWindow()
+        {
+            if (micWin != null) { micWin.Activate(); return; }
+            if (state != State.Idle) { Toast("Stop the take first"); return; }
+            var uiF = new FontFamily("Segoe UI"); var semi = new FontFamily("Segoe UI Semibold");
+            micWin = new Window { Title = "Microphone", Width = 560, SizeToContent = SizeToContent.Height, Topmost = true, WindowStyle = WindowStyle.ToolWindow,
+                Background = new SolidColorBrush(Color.FromRgb(0x10, 0x14, 0x16)), ShowInTaskbar = false, ResizeMode = ResizeMode.NoResize,
+                Owner = this, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+            var box = new ComboBox { Margin = new Thickness(8, 0, 0, 0), FontFamily = uiF, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center, ToolTip = "Which microphone records your takes" };
+            var row = new DockPanel();
+            var cap = new TextBlock { Text = "Microphone", FontFamily = semi, FontSize = 13.5, Foreground = Future, VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(cap, Dock.Left); row.Children.Add(cap); row.Children.Add(box);
+            var hint = new TextBlock { FontFamily = uiF, FontSize = 12.5, Foreground = Current, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 7, 0, 10) };
+            var fill = new Border { HorizontalAlignment = HorizontalAlignment.Left, Width = 0, CornerRadius = new CornerRadius(4), Background = Brushes.LimeGreen };
+            var track = new Border { Height = 18, CornerRadius = new CornerRadius(4), Background = new SolidColorBrush(Color.FromRgb(0x26, 0x2C, 0x30)), Child = fill };
+            var heard = new TextBlock { FontFamily = semi, FontSize = 14.5, Foreground = Future, Margin = new Thickness(0, 7, 0, 10), TextWrapping = TextWrapping.Wrap };
+            var checkNote = new TextBlock { FontFamily = uiF, FontSize = 12.5, Foreground = Dim, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+            var checkBtn = BigButton("Sound check...", "Compares your mics, sets the level and the voice settings. A minute or two.", () => { CloseMicWindow(); OpenSoundCheck(); });
+            var checkRow = new DockPanel(); DockPanel.SetDock(checkBtn, Dock.Right); checkRow.Children.Add(checkBtn); checkRow.Children.Add(checkNote);
+            var sp = new StackPanel { Margin = new Thickness(14, 12, 14, 12) };
+            sp.Children.Add(row); sp.Children.Add(hint); sp.Children.Add(track); sp.Children.Add(heard); sp.Children.Add(checkRow);
+            micWin.Content = sp;
+
+            bool filling = false; string shown = null;
+            Action startMeter = () =>
+            {
+                if (micMeter != null) micMeter.Stop();
+                micPeak = 0;
+                var m = new MicCapture { Device = MicCapture.Find(cfg.Mic) };
+                m.Data += bytes =>
+                {
+                    int pk = 0;
+                    for (int i = 0; i + 1 < bytes.Length; i += 2) { int v = Math.Abs((int)(short)(bytes[i] | (bytes[i + 1] << 8))); if (v > pk) pk = v; }
+                    float f = pk / 32768f; if (f > micPeak) micPeak = f;
+                };
+                micMeter = m; m.Start();
+            };
+            Action fillMics = () => WithMics(on =>
+            {
+                if (micWin == null) return;
+                var gone = MissingMics(on);
+                string sig = string.Join("|", on) + "#" + string.Join("|", gone) + "#" + cfg.Mic;
+                if (sig == shown) return;
+                shown = sig; filling = true; box.Items.Clear();
+                box.Items.Add(new ComboBoxItem { Content = "Windows default", Tag = "", IsSelected = cfg.Mic.Length == 0 });
+                foreach (string n in on) box.Items.Add(new ComboBoxItem { Content = n, Tag = n, IsSelected = n == cfg.Mic });
+                foreach (string n in gone) box.Items.Add(new ComboBoxItem { Content = n + "   (not connected)", Tag = n, IsEnabled = false, IsSelected = n == cfg.Mic });
+                filling = false;
+                bool missing = cfg.Mic.Length > 0 && !on.Contains(cfg.Mic);
+                hint.Text = missing ? "\"" + cfg.Mic + "\" is not connected, so the bar shows the Windows default mic. Video takes fall back to that mic; podcast takes will not start. Connect it, or pick another here."
+                    : System.Text.RegularExpressions.Regex.IsMatch(cfg.Mic, "^(Headset|Hands-Free)|AirPods") ? "A Bluetooth headset switches to call sound while its mic is in use."
+                    : gone.Count > 0 ? "Pick a microphone, then talk: the bar shows what it hears. " + gone[0] + " is not connected."
+                    : "Pick a microphone, then talk: the bar shows what it hears.";
+                checkNote.Text = VoiceProfile.Load(appDir, cfg.Mic) != null ? "This mic has a sound check: takes use its checked level and settings."
+                    : "No sound check for this mic yet. It sets the right level and voice settings.";
+                startMeter();
+            });
+            box.SelectionChanged += (s, e) =>
+            {
+                var it = box.SelectedItem as ComboBoxItem;
+                if (filling || it == null || (string)it.Tag == cfg.Mic) return;
+                SetMic((string)it.Tag); fillMics();
+            };
+            double level = 0; int ticks = 0; DateTime lastHeard = DateTime.MinValue;
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+            timer.Tick += (s, e) =>
+            {
+                if (state != State.Idle) { CloseMicWindow(); return; }      // a take owns the mic
+                if (++ticks % 60 == 0 && !box.IsDropDownOpen) fillMics();
+                if (micMeter == null) return;
+                double p = micPeak; micPeak = 0;
+                level = Math.Max(p, level * 0.8);
+                double db = level > 0.00003 ? 20 * Math.Log10(level) : -90;
+                fill.Width = Math.Max(0, track.ActualWidth * Math.Max(0, Math.Min(1, (db + 60) / 60)));
+                fill.Background = db > -3 ? Coral : Brushes.LimeGreen;
+                if (db > -40) lastHeard = DateTime.Now;
+                heard.Text = micMeter.Error != null ? "This microphone could not be opened. Pick another."
+                    : db > -3 ? "Very loud. Move back a little, or run the sound check."
+                    : (DateTime.Now - lastHeard).TotalSeconds < 1.5 ? "I can hear you."
+                    : "Say something. The bar should move when you talk.";
+            };
+            micWin.Closed += (s, e) => { timer.Stop(); if (micMeter != null) { micMeter.Stop(); micMeter = null; } micWin = null; };
+            micWin.Show();
+            fillMics(); timer.Start();
+        }
+
         void FillMicMenu(MenuItem micMenu)
         {
             micMenu.Items.Clear();
             micMenu.Items.Add(new MenuItem { Header = "(looking...)", IsEnabled = false });
-            rec.Send("mics", reply =>
+            WithMics(on =>
             {
                 micMenu.Items.Clear();
-                var names = new List<string> { "" };
-                if (reply.StartsWith("mics ")) names.AddRange(reply.Substring(5).Split('|').Where(x => x.Length > 0));
-                foreach (string name in names)
+                foreach (string name in new[] { "" }.Concat(on))
                 {
                     string n = name;
-                    var mi = new MenuItem { Header = n.Length == 0 ? "Windows default" : n,
-                        IsCheckable = true, IsChecked = n == cfg.Mic };
-                    mi.Click += (s, e) => { cfg.Mic = n; rec.InitCamera = null; rec.Send("release", null); Toast("Recording mic: " + (n.Length == 0 ? "Windows default" : n)); SaveSoon();
-                        if (cfg.FollowMic.Length == 0 && wf != null) { StopVoice(); StartVoice(); } };
+                    var mi = new MenuItem { Header = MicLabel(n), IsCheckable = true, IsChecked = n == cfg.Mic };
+                    mi.Click += (s, e) => SetMic(n);
                     micMenu.Items.Add(mi);
                 }
+                foreach (string name in MissingMics(on))
+                    micMenu.Items.Add(new MenuItem { Header = name + "   (not connected)", IsEnabled = false, IsCheckable = true, IsChecked = name == cfg.Mic });
             });
+        }
+
+        // The cameras connected right now. Every camera ever seen is remembered, so an unplugged one can be shown
+        // as "not connected" instead of silently vanishing from the list.
+        void WithCameras(Action<List<string>> got)
+        {
+            rec.Send("list", reply =>
+            {
+                var on = new List<string>();
+                if (reply.StartsWith("cams ")) on.AddRange(reply.Substring(5).Split('|').Where(x => x.Length > 0));
+                var known = new List<string>(cfg.KnownCameras ?? new string[0]);
+                bool grew = false;
+                foreach (string n in on) if (!known.Contains(n)) { known.Add(n); grew = true; }
+                if (grew) { cfg.KnownCameras = known.ToArray(); SaveSoon(); }
+                got(on);
+            });
+        }
+        List<string> MissingCameras(List<string> on) { return new[] { cfg.Camera }.Concat(cfg.KnownCameras ?? new string[0]).Where(x => x.Length > 0 && !on.Contains(x)).Distinct().ToList(); }
+
+        // Switch camera (or picture size). The framing window opens so the change is seen, not just announced.
+        void SetCamera(string n)
+        {
+            if (cfg.Camera.Length > 0 && !(cfg.KnownCameras ?? new string[0]).Contains(cfg.Camera)) cfg.KnownCameras = (cfg.KnownCameras ?? new string[0]).Concat(new[] { cfg.Camera }).ToArray();
+            cfg.Camera = n; SaveSoon(); ShowKind();
+            ReopenCamera();
+            if (preview == null && state == State.Idle && !cfg.Podcast) TogglePreview();
+            else if (preview == null) Toast("Camera: " + n);
+        }
+        void ReopenCamera()
+        {
+            rec.InitCamera = null; usedCamera = null; rec.Send("release", null);
+            if (preview == null) return;
+            if (previewLabel != null) previewLabel.Text = "Switching camera...";
+            EnsureCamera(() => { }, err => { if (previewLabel != null) previewLabel.Text = "Camera failed: " + err; });
         }
 
         void FillCameraMenu(MenuItem camMenu)
         {
             camMenu.Items.Clear();
             camMenu.Items.Add(new MenuItem { Header = "(looking...)", IsEnabled = false });
-            rec.Send("list", reply =>
+            WithCameras(on =>
             {
                 camMenu.Items.Clear();
-                if (!reply.StartsWith("cams ")) { camMenu.Items.Add(new MenuItem { Header = reply, IsEnabled = false }); return; }
-                foreach (string name in reply.Substring(5).Split('|'))
+                if (on.Count == 0) camMenu.Items.Add(new MenuItem { Header = "No camera is connected", IsEnabled = false });
+                foreach (string name in on)
                 {
-                    if (name.Length == 0) continue;
                     string n = name;
                     var mi = new MenuItem { Header = n, IsCheckable = true, IsChecked = n == cfg.Camera };
-                    mi.Click += (s, e) => { cfg.Camera = n; rec.InitCamera = null; rec.Send("release", null); Toast("Camera: " + n); SaveSoon(); };
+                    mi.Click += (s, e) => SetCamera(n);
                     camMenu.Items.Add(mi);
                 }
+                foreach (string name in MissingCameras(on))
+                    camMenu.Items.Add(new MenuItem { Header = name + "   (not connected: plug it in)", IsEnabled = false });
                 camMenu.Items.Add(new Separator());
                 foreach (string q in new[] { "1080", "720" })
                 {
                     string qq = q;
                     var mi = new MenuItem { Header = q + "p", IsCheckable = true, IsChecked = cfg.Quality == q };
-                    mi.Click += (s, e) => { cfg.Quality = qq; rec.InitCamera = null; rec.Send("release", null); SaveSoon(); };
+                    mi.Click += (s, e) => { cfg.Quality = qq; SaveSoon(); ReopenCamera(); };
                     camMenu.Items.Add(mi);
                 }
             });
@@ -3266,14 +3442,63 @@ namespace Prompter
         {
             if (preview != null) { ClosePreview(); return; }
             if (state != State.Idle) { Toast("Preview is off during a take (keep your eyes up)"); return; }
-            preview = new Window { Title = "Framing", Width = 520, Height = 320, Topmost = true, WindowStyle = WindowStyle.ToolWindow,
+            preview = new Window { Title = "Camera and framing", Width = 540, Height = 400, Topmost = true, WindowStyle = WindowStyle.ToolWindow,
                 Background = Brushes.Black, ShowInTaskbar = false };
             previewImg = new Image { Stretch = Stretch.Uniform };
             var g = new Grid(); g.Children.Add(previewImg);
             var label = new TextBlock { Text = "Starting camera...", Foreground = Dim, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             g.Children.Add(label);
-            preview.Content = g;
-            preview.Closed += (s, e) => { if (previewTimer != null) previewTimer.Stop(); preview = null; };
+            previewLabel = label;
+            // the camera is chosen here, beside its picture: pick one and the picture changes
+            var uiF = new FontFamily("Segoe UI");
+            var camBox = new ComboBox { MinWidth = 250, Margin = new Thickness(8, 0, 8, 0), FontFamily = uiF, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "Which camera records your takes" };
+            var qBox = new ComboBox { Width = 78, FontFamily = uiF, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center, ToolTip = "Picture size of the takes" };
+            foreach (string q in new[] { "1080", "720" }) qBox.Items.Add(new ComboBoxItem { Content = q + "p", Tag = q, IsSelected = cfg.Quality == q });
+            var camHint = new TextBlock { FontFamily = uiF, FontSize = 12.5, Foreground = Current, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(10, 0, 10, 7) };
+            var camRow = new DockPanel { Margin = new Thickness(10, 7, 10, 6), LastChildFill = false };
+            camRow.Children.Add(new TextBlock { Text = "Camera", FontFamily = new FontFamily("Segoe UI Semibold"), FontSize = 13.5, Foreground = Future, VerticalAlignment = VerticalAlignment.Center });
+            camRow.Children.Add(camBox); camRow.Children.Add(qBox);
+            var top = new StackPanel { Background = new SolidColorBrush(Color.FromRgb(0x10, 0x14, 0x16)) };
+            top.Children.Add(camRow); top.Children.Add(camHint);
+            var root = new DockPanel(); DockPanel.SetDock(top, Dock.Top); root.Children.Add(top); root.Children.Add(g);
+            preview.Content = root;
+            bool filling = false; string shown = null;
+            Action fillCams = () => WithCameras(on =>
+            {
+                if (preview == null) return;
+                var gone = MissingCameras(on);
+                // a camera was plugged in or pulled out: move to the one that should be showing
+                string want = on.Contains(cfg.Camera) ? cfg.Camera : (on.Count > 0 ? on[0] : null);
+                if (want != null && usedCamera != null && usedCamera != want && state == State.Idle) ReopenCamera();
+                string sig = string.Join("|", on) + "#" + string.Join("|", gone) + "#" + cfg.Camera;
+                if (sig == shown) return;
+                shown = sig; filling = true; camBox.Items.Clear();
+                foreach (string n in on) camBox.Items.Add(new ComboBoxItem { Content = n, Tag = n, IsSelected = n == cfg.Camera });
+                foreach (string n in gone) camBox.Items.Add(new ComboBoxItem { Content = n + "   (not connected)", Tag = n, IsEnabled = false, IsSelected = n == cfg.Camera });
+                filling = false;
+                camHint.Text = on.Count == 0 ? "No camera is connected. Plug one in and it appears here."
+                    : !on.Contains(cfg.Camera) ? "\"" + cfg.Camera + "\" is not connected, so this is " + on[0] + ". Plug it in and the picture switches to it."
+                    : gone.Count > 0 ? gone[0] + " is not connected. Plug it in and you can pick it here."
+                    : on.Count == 1 ? "This is the only camera connected. Plug in another and it appears in this list."
+                    : "Pick a camera and the picture below changes to it.";
+            });
+            camBox.SelectionChanged += (s, e) =>
+            {
+                var it = camBox.SelectedItem as ComboBoxItem;
+                if (filling || it == null || (string)it.Tag == cfg.Camera) return;
+                SetCamera((string)it.Tag);
+            };
+            qBox.SelectionChanged += (s, e) =>
+            {
+                var it = qBox.SelectedItem as ComboBoxItem;
+                if (it == null || (string)it.Tag == cfg.Quality) return;
+                cfg.Quality = (string)it.Tag; SaveSoon(); ReopenCamera();
+            };
+            camListTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            camListTimer.Tick += (s, e) => { if (!camBox.IsDropDownOpen && state == State.Idle) fillCams(); };
+            camListTimer.Start(); fillCams();
+            preview.Closed += (s, e) => { if (previewTimer != null) previewTimer.Stop(); camListTimer.Stop(); previewLabel = null; preview = null; };
             preview.Show();
             {   // beside the strip, on the same screen
                 var r = PxRect(); var area = MyScreen().WorkingArea;

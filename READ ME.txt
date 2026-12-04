@@ -57,6 +57,17 @@ MICROPHONE
   default = Windows default. AirPods work, but Windows records them at phone-call quality (16 kHz) and switches
   their sound to call mode; the Samsung camera's mic usually sounds better in the video. Try both.
 
+  CHOOSING THE CAMERA AND THE MICROPHONE
+  Camera: menu > Picture > Choose the camera and check the framing (or click "Camera: ... (change)" on the start
+  screen). The window has a list of cameras above the live picture: pick one and the picture changes to it.
+  Microphone: menu > Sound > Choose the microphone and see its level (or click "Mic: ... (change)"). Pick one, talk,
+  and the bar shows what it hears. The Sound check button is in the same window.
+  A camera or mic the app has seen before but cannot find now is listed greyed as "not connected": plug it in and it
+  becomes pickable within a few seconds (the Samsung camera needs the monitor's USB-C cable, not only HDMI). If the
+  chosen one is missing when a take starts, a message says which device is used instead.
+  A device Windows itself does not offer cannot be listed. AirPods connected as headphones only (no AirPods entry
+  under Windows Settings > System > Sound > Input) have no microphone for any app to open.
+
 LIGHT
   Blackout   From Record until the take is saved, the strip's screen turns black (the strip stays on top), so the
              monitor does not light you from below or show up as a bright reflection in glass behind you.
