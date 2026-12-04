@@ -96,10 +96,31 @@ for take in a.takes:
         else:
             print("GRADE reusing", picture, flush=True)
 
+    # the second camera gets the same look, if the plan cuts to it
+    picture2 = None
+    pl = json.load(open(plan, encoding="utf-8"))
+    if picture and pl.get("cam2") and any(s.get("cam") == 2 for s in pl["shots"]):
+        c2 = pl["cam2"]["file"]; b2 = os.path.join(edit, "_build", base, "cam2")
+        os.makedirs(b2, exist_ok=True)
+        picture2 = os.path.join(edit, base + "_cam2_graded_" + lookname + ".mp4")
+        newest = max(os.path.getmtime(c2), os.path.getmtime(a.look) if os.path.exists(a.look) else 0)
+        if not os.path.exists(picture2) or os.path.getmtime(picture2) < newest:
+            d2 = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Teleprompter", "depth", "cam2")
+            if look.get("Background Blur", 0) > 0 and not os.path.isdir(os.path.join(d2, base + "_depth")):
+                print("DEPTH finding depth for the second camera's background blur...", flush=True)
+                run([sys.executable, os.path.join(HERE, "depth_take.py"), "--take", c2, "--out", d2])
+            print("GRADE applying the look '%s' to the second camera..." % lookname, flush=True)
+            run(blend(os.path.join(HERE, "grade_take.py"), "--", "--take", c2, "--look", a.look, "--out", b2,
+                      "--depth", os.path.join(d2, base + "_depth")))
+            os.replace(os.path.join(b2, base + "_graded.mp4"), picture2)
+        else:
+            print("GRADE reusing", picture2, flush=True)
+
     for shape in a.shapes.split(","):
         print("EDIT %s..." % shape, flush=True)
         cmd = [os.path.join(HERE, "edit_take.py"), "--", "--take", take, "--plan", plan, "--shape", shape, "--out", edit]
         if picture: cmd += ["--picture", picture]
+        if picture2: cmd += ["--picture2", picture2]
         if picture and look.get("Vignette", 0):   # the grade leaves the vignette out: it belongs on the framed shot
             cmd += ["--vignette=%g,%g" % (look["Vignette"], look.get("Vignette Feather", 50))]
         if shape == "9x16": cmd += ["--burn"]

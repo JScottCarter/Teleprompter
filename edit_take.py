@@ -129,6 +129,7 @@ ap.add_argument("--plan", help="<take>_edit.json from plan_edit.py: shots, trim,
 ap.add_argument("--shape", default="16x9", choices=["16x9", "9x16"])
 ap.add_argument("--vignette", help="amount,feather like the Look sliders (-50,50): darkens the corners of the final frame")
 ap.add_argument("--picture", help="the picture to cut (e.g. the graded take); the sound still comes from --take")
+ap.add_argument("--picture2", help="the second camera's picture (e.g. graded); default: the plan's cam2 file as recorded")
 ap.add_argument("--fade", type=float, default=0.08, help="audio fade at each cut, seconds")
 ap.add_argument("--cut", help="stretches to remove, in take seconds: 45.6-51.1[,70.2-71.0] (jump cuts, short audio fades)")
 ap.add_argument("--crop", help="x,y,w in take pixels: the 16:9 window to keep (height = w*9/16), enlarged to full frame")
@@ -246,10 +247,10 @@ SIZES = {"16x9": {"wide": 0.20, "medium": 0.27, "close": 0.34, "max": 2.2, "eye"
          "9x16": {"wide": 0.14, "medium": 0.18, "close": 0.23, "max": 3.0, "eye": 0.36}}
 
 
-def framing(face, size):
+def framing(face, size, pic=None):
     """(scale, centre x, centre y in take pixels) for a shot: the face at the size's height, its centre a little
     above the middle, the window kept inside the real picture (no black bars), each size clearly tighter than wide"""
-    S = SIZES[a.shape]; px0, py0, px1, py1 = plan.get("picture", [0, 0, TW, TH])
+    S = SIZES[a.shape]; px0, py0, px1, py1 = pic or plan.get("picture", [0, 0, TW, TH])
     fx, fy, fh = face
     s_min = max(OW / (px1 - px0), OH / (py1 - py0))
     raw = lambda z: OH / (fh / S[z])
@@ -275,8 +276,30 @@ for k0, k1 in keep:
         print("EDIT warning: shots do not cover %.2f-%.2f (check the plan)" % (k0, k1))
 sed = sc.sequence_editor_create()
 strips, cursor = [], 1
+C2 = plan.get("cam2") if plan else None
+src2 = (os.path.abspath(a.picture2) if a.picture2 else C2["file"]) if C2 else None
+if C2 and int(round(C2["fps"])) != fps:
+    print("EDIT warning: the second camera recorded %g frames a second, the main one %d: its shots may drift" % (C2["fps"], fps))
+raw2, all2 = [], []                                    # second-camera strips: cut as recorded (no look applied), and all of them
 for k0, k1, sh in parts:                               # one strip per piece, butted together (jump cuts, punch-ins)
     f0, f1 = int(round(k0 * fps)), int(round(k1 * fps))
+    two = bool(sh and sh.get("cam") == 2 and C2 and os.path.exists(src2))
+    if two:
+        # the same moment in the second file: it started C2["lag"] seconds after the main one
+        g0 = max(0, int(round((k0 - C2["lag"]) * fps))); g1 = g0 + (f1 - f0)
+        st = sed.strips.new_movie("cam2_%02d" % len(strips), src2, channel=2, frame_start=cursor - g0)
+        st.frame_offset_start = g0
+        st.frame_offset_end = max(0, st.frame_duration - g1)
+        W2, H2 = C2["size"]
+        s_, cx, cy = framing(sh["face"], sh["size"], C2["picture"])
+        st.transform.scale_x = st.transform.scale_y = s_
+        st.transform.offset_x = -(cx - W2 / 2) * s_
+        st.transform.offset_y = (cy - H2 / 2) * s_
+        if not a.picture2: raw2.append(st)
+        all2.append(st)
+        print("EDIT shot %6.2f-%6.2f %-6s x%.2f  camera 2" % (k0, k1, sh["size"], s_))
+        strips.append(st); cursor += f1 - f0
+        continue
     st = sed.strips.new_movie("take%02d" % len(strips), src, channel=2, frame_start=cursor - f0)
     st.frame_offset_start = f0
     st.frame_offset_end = max(0, st.frame_duration - f1)
@@ -307,11 +330,14 @@ if a.vignette:
     vs.blend_type = "MULTIPLY"
     print("EDIT vignette %g, feather %g" % (amt, feather))
 for mv in strips:
-  if abs(a.gamma - 1.0) > 1e-3:
+  gm = 1.15 if (mv in raw2 and a.picture) else a.gamma     # an ungraded second camera beside a graded main one: the plain lift
+  gain = tuple(C2.get("match", [1, 1, 1])) if mv in all2 else (1, 1, 1)   # the second camera's colour brought to the main one's
+  if abs(gm - 1.0) > 1e-3 or max(abs(v - 1) for v in gain) > 1e-3:
     mod = mv.modifiers.new("brighten", "COLOR_BALANCE")
     cb = mod.color_balance
     cb.correction_method = "LIFT_GAMMA_GAIN"
-    cb.gamma = (a.gamma, a.gamma, a.gamma)
+    cb.gamma = (gm, gm, gm)
+    cb.gain = gain
   if a.crop and not plan:
     # keep a 16:9 window of the take and enlarge it to the full frame (talking-head framing)
     cx0, cy0, cw = [float(v) for v in a.crop.split(",")]

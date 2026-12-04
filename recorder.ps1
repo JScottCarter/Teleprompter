@@ -2,7 +2,11 @@
 # answers one line on stdout. Uses Windows' own MediaCapture (the Camera app's engine); nothing to install.
 #   list                      -> "cams <name>|<name>..."
 #   mics                      -> "mics <name>|<name>..."
-#   init <camera>|<720|1080>|<mic or empty>  -> "ok init <camera> + <mic>" (keeps the camera open until release/quit)
+#   init <camera>|<720|1080>|<mic or empty>|<raw or empty>|<second camera or empty>
+#                             -> "ok init <camera> + <mic> raw=<yes|no> cam2=<name|no>" (keeps the camera open until release/quit)
+#                             With a second camera, every .mp4 take also records it to cam2\<same name> beside the take
+#                             (same mic in both files, so the edit can line them up by their sound).
+#   snap2 <full path.jpg>     -> "ok snap2" (a still from the second camera)
 #   ainit <mic or empty>|<raw|default>|<second mic or empty>  -> "ok ainit <mic> level=<0-100> raw=<yes|no> air=<yes|no>"
 #                             (audio only, no camera is opened). With a second mic, every .wav take also records it to
 #                             air\<same name> beside the take: the top end for a blend (voice_blend.py).
@@ -66,8 +70,10 @@ function Get-StorageFile([string]$path) {
 
 $mc = $null; $quality = '1080'; $recording = $false
 $mc2 = $null; $rec2 = $false      # the second mic of a blended podcast take
+$mcB = $null; $recB = $false      # the second camera of a video take
 $volBefore = $null      # the mic's Windows level before a podcast take changed it; put back on release
 function Release-Cam {
+    if ($script:mcB) { try { if ($script:recB) { Wait-Act ($script:mcB.StopRecordAsync()) } } catch {}; $script:mcB.Dispose(); $script:mcB = $null; $script:recB = $false }
     if ($script:mc2) { try { if ($script:rec2) { Wait-Act ($script:mc2.StopRecordAsync()) } } catch {}; $script:mc2.Dispose(); $script:mc2 = $null; $script:rec2 = $false }
     if ($script:mc) { if ($null -ne $script:volBefore) { try { $script:mc.AudioDeviceController.VolumePercent = $script:volBefore } catch {}; $script:volBefore = $null }; try { if ($script:recording) { Wait-Act ($script:mc.StopRecordAsync()) } } catch {}; $script:mc.Dispose(); $script:mc = $null; $script:recording = $false } }
 
@@ -83,7 +89,7 @@ while ($true) {
             'mics' { $reply = 'mics ' + ((Get-Mics | ForEach-Object Name) -join '|') }
             'init' {
                 Release-Cam
-                $name, $q, $micName, $proc = $arg -split '\|'
+                $name, $q, $micName, $proc, $name2 = $arg -split '\|'
                 if ($q) { $quality = $q }
                 $cams = @(Get-Cams)
                 if ($cams.Count -eq 0) { throw 'no camera found' }
@@ -105,7 +111,22 @@ while ($true) {
                     try { Wait-Act ($mc.InitializeAsync($s)); if ($try -eq 'raw') { $isRaw = 'yes' }; break }
                     catch { $mc.Dispose(); $mc = $null; if ($try -eq 'default') { throw } }   # this mic or camera has no raw mode
                 }
-                $reply = "ok init $($cam.Name) + $micLabel raw=$isRaw"
+                # the second camera: its own capture, same mic. A failure here never costs the main camera.
+                $cam2 = 'no'
+                if ($name2) {
+                    $camB = $cams | Where-Object { $_.Name -eq $name2 -and $_.Id -ne $cam.Id } | Select-Object -First 1
+                    if ($camB) {
+                        try {
+                            $sB = New-Object Windows.Media.Capture.MediaCaptureInitializationSettings
+                            $sB.VideoDeviceId = $camB.Id
+                            if ($s.AudioDeviceId) { $sB.AudioDeviceId = $s.AudioDeviceId }
+                            $sB.StreamingCaptureMode = [Windows.Media.Capture.StreamingCaptureMode]::AudioAndVideo
+                            $mcB = New-Object Windows.Media.Capture.MediaCapture
+                            Wait-Act ($mcB.InitializeAsync($sB)); $cam2 = $camB.Name
+                        } catch { if ($mcB) { $mcB.Dispose() }; $mcB = $null }
+                    }
+                }
+                $reply = "ok init $($cam.Name) + $micLabel raw=$isRaw cam2=$cam2"
             }
             'ainit' {
                 # podcast mode: the mic alone. 'raw' asks Windows to skip its own noise suppression and level pumping.
@@ -153,11 +174,23 @@ while ($true) {
                         Wait-Act ($mc2.StartRecordToStorageFileAsync((Wav-Profile), $f2)); $rec2 = $true
                     } catch { $rec2 = $false }
                 }
+                if ($mcB -and $file.Path -like '*.mp4') {
+                    try {   # a failing second camera never costs the take
+                        $dirB = Join-Path (Split-Path $file.Path) 'cam2'
+                        New-Item -ItemType Directory -Force $dirB | Out-Null
+                        $fB = Get-StorageFile (Join-Path $dirB (Split-Path $file.Path -Leaf))
+                        # the size this camera really delivers: asking a 720p camera for 1080p only blows the file up
+                        $vp = $mcB.VideoDeviceController.GetMediaStreamProperties([Windows.Media.Capture.MediaStreamType]::VideoRecord)
+                        $qB = if ($vp.Height -ge 1080 -and $quality -ne '720') { [Windows.Media.MediaProperties.VideoEncodingQuality]::HD1080p } else { [Windows.Media.MediaProperties.VideoEncodingQuality]::HD720p }
+                        Wait-Act ($mcB.StartRecordToStorageFileAsync([Windows.Media.MediaProperties.MediaEncodingProfile]::CreateMp4($qB), $fB)); $recB = $true
+                    } catch { $recB = $false }
+                }
                 $reply = "ok start $($sw.ElapsedMilliseconds) $($file.Path)"
             }
             'stop' {
                 if ($mc -and $recording) { Wait-Act ($mc.StopRecordAsync()) }; $recording = $false
                 if ($mc2 -and $rec2) { try { Wait-Act ($mc2.StopRecordAsync()) } catch {} }; $rec2 = $false
+                if ($mcB -and $recB) { try { Wait-Act ($mcB.StopRecordAsync()) } catch {} }; $recB = $false
                 $reply = 'ok stop'
             }
             'snap' {
@@ -166,6 +199,13 @@ while ($true) {
                 $f = Wait-Op ($folder.CreateFileAsync((Split-Path $arg -Leaf), [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
                 Wait-Act ($mc.CapturePhotoToStorageFileAsync([Windows.Media.MediaProperties.ImageEncodingProperties]::CreateJpeg(), $f))
                 $reply = 'ok snap'
+            }
+            'snap2' {
+                if (-not $mcB) { throw 'second camera not open' }
+                $folder = Wait-Op ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync((Split-Path $arg))) ([Windows.Storage.StorageFolder])
+                $f = Wait-Op ($folder.CreateFileAsync((Split-Path $arg -Leaf), [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
+                Wait-Act ($mcB.CapturePhotoToStorageFileAsync([Windows.Media.MediaProperties.ImageEncodingProperties]::CreateJpeg(), $f))
+                $reply = 'ok snap2'
             }
             'face' {
                 # Windows' built-in face detector on a still: "ok face x,y,w,h;x,y,w,h" (pixels), or "ok face" for none

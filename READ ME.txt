@@ -68,6 +68,25 @@ MICROPHONE
   A device Windows itself does not offer cannot be listed. AirPods connected as headphones only (no AirPods entry
   under Windows Settings > System > Sound > Input) have no microphone for any app to open.
 
+  TWO CAMERAS (a second angle to cut to)
+  With two cameras connected, a video take can record both. Sound always comes from the one chosen mic.
+  1. Pick it: menu > Picture > Second camera (or the "Second camera" list in the framing window, which shows both
+     pictures side by side). "Off" records one camera as before. With only one camera connected nothing changes.
+  2. Say which lines are for it: menu > Script > Pick the lines for the second camera. Tick the paragraphs you will
+     say into the second camera. A tick writes {camera 2} at the start of that paragraph in the script file
+     ({camera 1} switches back inside a paragraph, if you type it yourself).
+  3. Tell the strip where that camera is: menu > Picture > Second camera > Place the strip under the second camera.
+     The strip moves to the other screen; drag and size it under that camera, then pick "Save the strip's place" in
+     the same menu. Without this it sits at the top centre of the other screen.
+  During a take the strip jumps to the other screen for those lines, with a small "(camera 2)" note, and jumps back
+  with "(camera 1)". Turn, then read. In steady-speed mode the text waits a beat at each jump.
+  Files: the second camera goes to takes\cam2\<same name>.mp4, with <same name>.json holding the seconds you were
+  on it. Edit Take.bat lines the two files up by their sound, cuts to the second camera for those stretches and back,
+  gives it the same look, and pulls its colour toward the main camera's. A take with a second file but no marked
+  lines uses the stretches where you lean toward the second camera instead (a guess; marking lines is exact).
+  Good to know: put the second camera near eye height and about an arm's length away, and dim that screen (menu >
+  Screen > Black on every screen). A laptop camera is 720p and softer than the main one: best for short asides.
+
 LIGHT
   Blackout   From Record until the take is saved, the strip's screen turns black (the strip stays on top), so the
              monitor does not light you from below or show up as a bright reflection in glass behind you.

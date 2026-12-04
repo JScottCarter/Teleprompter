@@ -42,6 +42,8 @@ namespace Prompter
         public int PodcastMusicAfter = 1, PodcastMusicUnder = 0;   // the piece plays after this part; it starts this many seconds early, quietly
         public bool ReviewTakes = true;       // after each take, show the review card (sound verdict, playback)
         public string Camera = "Samsung SlimFit Cam";
+        public string Camera2 = "";           // a second camera recorded with every video take ("" = off)
+        public double[] Strip2 = new double[0];   // where the strip sits for second-camera lines: left, top, width, height in screen pixels
         public string[] KnownMics = { };      // every mic seen so far, for the same reason as KnownCameras
         public string[] KnownCameras = { "Samsung SlimFit Cam" };   // every camera seen so far: an unplugged one is listed as "not connected"
         public string Quality = "1080";
@@ -99,6 +101,7 @@ namespace Prompter
         public bool SentenceEnd, Comma, ParaEnd;
         public string Cue;         // delivery note shown before this word, e.g. "slight smile" from {slight smile}
         public bool PauseBefore;  // "//" in the script: a beat before this word
+        public bool Cam2;         // read into the second camera: after {camera 2}, to the end of the line or {camera 1}
     }
 
     public static class ScriptParser
@@ -128,12 +131,13 @@ namespace Prompter
             text = text.Replace("\r\n", "\n").Replace('\r', '\n');
             text = Regex.Replace(text, @"\[[^\]\n]*\]", " ");          // ElevenLabs audio tags like [warmly]
             text = text.Replace('—', ' ').Replace(" - ", " ");      // dashes are not words
+            bool wasCam2 = false;
             foreach (string rawPara in text.Split('\n'))
             {
                 string para = rawPara.Trim();
                 if (para.Length == 0) continue;
                 Word last = null;
-                string cue = null; bool pause = false;
+                string cue = null; bool pause = false, cam2 = false;
                 // {delivery notes} and // pauses are shown on the strip but never read or matched
                 foreach (string seg in Regex.Split(para, @"(\{[^}]*\}|//)"))
                 {
@@ -141,6 +145,8 @@ namespace Prompter
                     if (seg.StartsWith("{") && seg.EndsWith("}"))
                     {
                         string c = seg.Substring(1, seg.Length - 2).Trim();
+                        var cm = Regex.Match(c, @"^cam(era)?\s*(1|2|one|two)$", RegexOptions.IgnoreCase);
+                        if (cm.Success) { string v = cm.Groups[2].Value.ToLowerInvariant(); cam2 = v == "2" || v == "two"; continue; }
                         if (c.Length > 0) cue = cue == null ? c : cue + ", " + c;
                         continue;
                     }
@@ -153,7 +159,8 @@ namespace Prompter
                             if (last != null) { last.Text += tok; Mark(last); }
                             continue;
                         }
-                        var w = new Word { Text = tok, Norm = norm, Cue = cue, PauseBefore = pause };
+                        if (cam2 != wasCam2) { string c2 = cam2 ? "camera 2" : "camera 1"; cue = cue == null ? c2 : c2 + ", " + cue; wasCam2 = cam2; }
+                        var w = new Word { Text = tok, Norm = norm, Cue = cue, PauseBefore = pause, Cam2 = cam2 };
                         cue = null; pause = false;
                         Mark(w);
                         words.Add(w);
@@ -985,6 +992,8 @@ namespace Prompter
         public DateTime RecStart;          // when recording actually began
         public double TextStartsAt = -1;   // seconds into the video when the text started
         public List<double> Marks = new List<double>();
+        public List<double[]> Cam2Spans = new List<double[]>();   // take seconds read into the second camera
+        public string Cam2;                // the second camera recorded with this take, null for none
         public bool Bad;
         public bool Recording;
     }
@@ -1037,6 +1046,8 @@ namespace Prompter
         Window preview; Image previewImg; DispatcherTimer previewTimer, camListTimer; TextBlock previewLabel, welcomeCam;
         Window micWin; MicCapture micMeter; volatile float micPeak; TextBlock welcomeMic; string micWarned;
         string usedCamera;             // the camera the recorder really opened (another one when the chosen one is unplugged)
+        string usedCamera2, cam2Warned; // the second camera the recorder opened, null for none
+        Image previewImg2;
         FontFamily font;
 
         static readonly SolidColorBrush Future = Freeze(Color.FromRgb(0xF4, 0xF2, 0xE9));
@@ -1532,6 +1543,7 @@ namespace Prompter
             script.Items.Add(item("Open...", "O", OpenScript));
             script.Items.Add(item("Paste from the clipboard", "Ctrl+V", PasteScript));
             script.Items.Add(item("Edit...", "E", EditScript));
+            script.Items.Add(item("Pick the lines for the second camera...", "", MarkCam2Lines));
             m.Items.Add(script);
 
             var follow = new MenuItem();
@@ -1584,6 +1596,9 @@ namespace Prompter
             refresh.Add(() => { camMenu.Header = "Camera:  " + cfg.Camera + ", " + cfg.Quality + "p"; });
             picture.Items.Add(camMenu);
             picture.Items.Add(item("Choose the camera and check the framing...", "P", TogglePreview));
+            var cam2Menu = lazy("Second camera", FillCamera2Menu);
+            refresh.Add(() => { cam2Menu.Header = "Second camera:  " + (cfg.Camera2.Length == 0 ? "off" : cfg.Camera2); });
+            picture.Items.Add(cam2Menu);
             picture.Items.Add(new Separator());
             picture.Items.Add(item("Light check and Auto light...", "K", LightCheck));
             picture.Items.Add(tick("Light my face with the screen during takes", "", () => cfg.ScreenLight, ToggleScreenLight));
@@ -1642,7 +1657,7 @@ namespace Prompter
 
         // What the recorder is asked to open for a video take. The last part is the sound check's choice for this mic
         // ("raw" = Windows' own noise suppression and level pumping off), empty when the mic has no sound check.
-        string CamKey() { return cfg.Camera + "|" + cfg.Quality + "|" + cfg.Mic + "|" + VoiceProfile.Str(VoiceProfile.Load(appDir, cfg.Mic), "mode", ""); }
+        string CamKey() { return cfg.Camera + "|" + cfg.Quality + "|" + cfg.Mic + "|" + VoiceProfile.Str(VoiceProfile.Load(appDir, cfg.Mic), "mode", "") + "|" + (cfg.Camera2 == cfg.Camera ? "" : cfg.Camera2); }
 
         // ---------------------------------------------------------- podcast mode (audio only)
         // The mic alone, opened the way the last sound check found best for it (Windows processing on or off, mic level).
@@ -1744,6 +1759,10 @@ namespace Prompter
                 string micPart = plus > 0 ? reply.Substring(8 + plus + 3) : "";
                 if (cfg.Mic.Length > 0 && micPart.StartsWith("Windows default mic") && micWarned != cfg.Mic)
                 { micWarned = cfg.Mic; Toast("\"" + cfg.Mic + "\" is not connected. Recording with the Windows default mic instead.", 8); }
+                var c2 = Regex.Match(reply, @" cam2=(.+)$");
+                usedCamera2 = c2.Success && c2.Groups[1].Value != "no" ? c2.Groups[1].Value : null;
+                if (cfg.Camera2.Length > 0 && cfg.Camera2 != cfg.Camera && usedCamera2 == null && cam2Warned != cfg.Camera2)
+                { cam2Warned = cfg.Camera2; Toast("The second camera \"" + cfg.Camera2 + "\" is not connected. Takes record one camera until it is plugged in.", 8); }
                 // video takes use the sound check too: the level it chose for this mic (put back when the camera is released)
                 int level = VoiceProfile.Int(VoiceProfile.Load(appDir, cfg.Mic), "level", -1);
                 if (level >= 0) rec.Send("micvol " + level, r => apply()); else apply();
@@ -1907,6 +1926,7 @@ namespace Prompter
         void SetCamera(string n)
         {
             if (cfg.Camera.Length > 0 && !(cfg.KnownCameras ?? new string[0]).Contains(cfg.Camera)) cfg.KnownCameras = (cfg.KnownCameras ?? new string[0]).Concat(new[] { cfg.Camera }).ToArray();
+            if (cfg.Camera2 == n) cfg.Camera2 = "";      // one camera cannot be both
             cfg.Camera = n; SaveSoon(); ShowKind();
             ReopenCamera();
             if (preview == null && state == State.Idle && !cfg.Podcast) TogglePreview();
@@ -1914,10 +1934,209 @@ namespace Prompter
         }
         void ReopenCamera()
         {
-            rec.InitCamera = null; usedCamera = null; rec.Send("release", null);
+            rec.InitCamera = null; usedCamera = null; usedCamera2 = null; rec.Send("release", null);
             if (preview == null) return;
             if (previewLabel != null) previewLabel.Text = "Switching camera...";
             EnsureCamera(() => { }, err => { if (previewLabel != null) previewLabel.Text = "Camera failed: " + err; });
+        }
+
+        // ---------------------------------------------------------- second camera
+        // With two cameras connected, every video take also records the second one (takes\cam2\<same name>.mp4).
+        // Lines marked {camera 2} in the script are read into it: the strip jumps to the other screen, under that
+        // camera, and back afterwards. The times are saved beside the second file so the edit cuts to it there.
+        void SetCamera2(string n)
+        {
+            cfg.Camera2 = n; cam2Warned = null; SaveSoon();
+            ReopenCamera();
+            if (preview == null && state == State.Idle && !cfg.Podcast) TogglePreview();
+            else if (preview == null) Toast(n.Length == 0 ? "Second camera off" : "Second camera: " + n);
+        }
+
+        void FillCamera2Menu(MenuItem menu)
+        {
+            menu.Items.Clear();
+            menu.Items.Add(new MenuItem { Header = "(looking...)", IsEnabled = false });
+            WithCameras(on =>
+            {
+                menu.Items.Clear();
+                var off = new MenuItem { Header = "Off: record one camera", IsCheckable = true, IsChecked = cfg.Camera2.Length == 0 };
+                off.Click += (s, e) => SetCamera2("");
+                menu.Items.Add(off);
+                var others = on.Where(x => x != cfg.Camera).ToList();
+                foreach (string name in others)
+                {
+                    string n = name;
+                    var mi = new MenuItem { Header = n, IsCheckable = true, IsChecked = n == cfg.Camera2 };
+                    mi.Click += (s, e) => SetCamera2(n);
+                    menu.Items.Add(mi);
+                }
+                if (cfg.Camera2.Length > 0 && !on.Contains(cfg.Camera2))
+                    menu.Items.Add(new MenuItem { Header = cfg.Camera2 + "   (not connected: plug it in)", IsEnabled = false, IsCheckable = true, IsChecked = true });
+                if (others.Count == 0) menu.Items.Add(new MenuItem { Header = "Only one camera is connected. Plug in another and it appears here.", IsEnabled = false });
+                menu.Items.Add(new Separator());
+                var lines = new MenuItem { Header = "Pick the script lines for the second camera..." };
+                lines.Click += (s, e) => MarkCam2Lines();
+                menu.Items.Add(lines);
+                var place = new MenuItem { Header = placing2 ? "Save the strip's place under the second camera" : "Place the strip under the second camera..." };
+                place.Click += (s, e) => PlaceStrip2();
+                menu.Items.Add(place);
+            });
+        }
+
+        // the strip's jump to the other screen
+        bool onCam2, hopped, placing2; RECT hopHome;
+        System.Windows.Forms.Screen OtherScreen()
+        {
+            var home = hopped ? System.Windows.Forms.Screen.FromRectangle(new System.Drawing.Rectangle(hopHome.L, hopHome.T, hopHome.R - hopHome.L, hopHome.B - hopHome.T)) : MyScreen();
+            return System.Windows.Forms.Screen.AllScreens.FirstOrDefault(sc => sc.DeviceName != home.DeviceName);
+        }
+        System.Drawing.Rectangle Strip2Rect(System.Windows.Forms.Screen other)
+        {
+            var b = other.Bounds;
+            if (cfg.Strip2 != null && cfg.Strip2.Length == 4 && b.Contains((int)cfg.Strip2[0] + 20, (int)cfg.Strip2[1] + 5))
+                return new System.Drawing.Rectangle((int)cfg.Strip2[0], (int)cfg.Strip2[1], (int)cfg.Strip2[2], (int)cfg.Strip2[3]);
+            // default: top of that screen, centred (a laptop's camera sits above the middle of its screen)
+            int w = (int)(b.Width * 0.62), h = Math.Max(150, (int)(b.Height * 0.27));
+            return new System.Drawing.Rectangle(b.X + (b.Width - w) / 2, b.Y, w, h);
+        }
+
+        void UpdateHop()
+        {
+            if (hwnd == IntPtr.Zero) return;
+            bool want = false;
+            if (!cfg.Podcast && words.Count > 0 && (state == State.Countdown || state == State.Running || state == State.Paused || state == State.Ending))
+                want = state == State.Ending ? onCam2 : words[Math.Min(words.Count - 1, (int)Math.Floor(pos + 0.35))].Cam2;
+            if (want != onCam2)
+            {
+                onCam2 = want;
+                if (take != null && take.Recording)
+                {
+                    double at = (DateTime.Now - take.RecStart).TotalSeconds;
+                    if (want) take.Cam2Spans.Add(new[] { at, -1.0 });
+                    else if (take.Cam2Spans.Count > 0 && take.Cam2Spans[take.Cam2Spans.Count - 1][1] < 0) take.Cam2Spans[take.Cam2Spans.Count - 1][1] = at;
+                }
+            }
+            bool there = onCam2 || placing2;
+            if (there == hopped) return;
+            if (there)
+            {
+                var other = OtherScreen();
+                if (other == null) return;       // one screen: the strip stays, the words still say (camera 2)
+                hopHome = PxRect();
+                var r = Strip2Rect(other);
+                hopped = true;
+                SetWindowPos(hwnd, IntPtr.Zero, r.X, r.Y, r.Width, r.Height, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            else
+            {
+                hopped = false;
+                SetWindowPos(hwnd, IntPtr.Zero, hopHome.L, hopHome.T, hopHome.R - hopHome.L, hopHome.B - hopHome.T, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            layoutDirty = true; shownY = double.NaN;
+            KeepStripOnTop();
+        }
+
+        void PlaceStrip2()
+        {
+            if (state != State.Idle) { Toast("Stop the take first"); return; }
+            if (!placing2)
+            {
+                if (OtherScreen() == null) { Toast("There is only one screen. The strip jumps to a second screen when one is connected.", 8); return; }
+                placing2 = true; UpdateHop();
+                Toast("Drag the strip under the second camera and size it. Then open the menu: Picture > Second camera > Save the strip's place.", 30);
+            }
+            else
+            {
+                var r = PxRect(); cfg.Strip2 = new double[] { r.L, r.T, r.R - r.L, r.B - r.T };
+                placing2 = false; UpdateHop(); SaveSoon();
+                Toast("Saved. The strip jumps there for the second camera's lines.", 6);
+            }
+        }
+
+        static readonly Regex CamMark = new Regex(@"\{\s*cam(era)?\s*(1|2|one|two)\s*\}[ \t]*", RegexOptions.IgnoreCase);
+
+        // Tick the lines to read into the second camera. A tick writes {camera 2} at the start of that line in the script.
+        void MarkCam2Lines()
+        {
+            if (state != State.Idle) { Toast("Stop the take first"); return; }
+            if (string.IsNullOrEmpty(scriptPath) || !File.Exists(scriptPath)) { Toast("Open a script first: menu, Script, Open", 6); return; }
+            string original = File.ReadAllText(scriptPath);
+            string nl = original.Contains("\r\n") ? "\r\n" : "\n";
+            string[] lines = original.Replace("\r\n", "\n").Split('\n');
+            var uiF = new FontFamily("Segoe UI");
+            var w = new Window { Title = "Lines for the second camera", Width = 760, Height = 640, Owner = this, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Topmost = true, Background = new SolidColorBrush(Color.FromRgb(0x10, 0x14, 0x16)), FontFamily = uiF };
+            var dp = new DockPanel { Margin = new Thickness(16, 12, 16, 12) };
+            var head = new TextBlock { Foreground = Future, FontSize = 14, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10),
+                Text = "Tick the lines you will say into the second camera. When the reading gets there, the strip jumps to the other screen, under that camera, " +
+                       "and the edit cuts to it for those lines. Each paragraph of the script is one line here." };
+            DockPanel.SetDock(head, Dock.Top); dp.Children.Add(head);
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 10, 0, 0) };
+            var save = new Button { Content = "Save", Padding = new Thickness(18, 5, 18, 5), Margin = new Thickness(0, 0, 8, 0) };
+            var cancel = new Button { Content = "Cancel", Padding = new Thickness(14, 5, 14, 5), IsCancel = true };
+            var count = new TextBlock { Foreground = Current, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
+            buttons.Children.Add(count); buttons.Children.Add(save); buttons.Children.Add(cancel);
+            DockPanel.SetDock(buttons, Dock.Bottom); dp.Children.Add(buttons);
+            var list = new StackPanel();
+            var boxes = new List<CheckBox>(); var idx = new List<int>();
+            Action recount = () =>
+            {
+                int n = boxes.Count(b => b.IsChecked == true);
+                count.Text = n == 0 ? "No lines for the second camera" : n + (n == 1 ? " line" : " lines") + " for the second camera";
+            };
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string shown = CamMark.Replace(lines[i], "").Trim();
+                if (shown.Length == 0) continue;
+                var cb = new CheckBox { Margin = new Thickness(0, 5, 0, 5), IsChecked = Regex.IsMatch(lines[i], @"^\s*\{\s*cam(era)?\s*(2|two)\s*\}", RegexOptions.IgnoreCase),
+                    Content = new TextBlock { Text = shown, TextWrapping = TextWrapping.Wrap, Foreground = Future, FontSize = 14.5, Margin = new Thickness(6, 0, 0, 0) } };
+                cb.Checked += (s, e) => recount(); cb.Unchecked += (s, e) => recount();
+                boxes.Add(cb); idx.Add(i); list.Children.Add(cb);
+            }
+            recount();
+            dp.Children.Add(new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+            w.Content = dp;
+            var before = boxes.Select(b => b.IsChecked == true).ToList();
+            save.Click += (s, e) =>
+            {
+                bool changed = false;
+                for (int k = 0; k < boxes.Count; k++)
+                {
+                    bool on = boxes[k].IsChecked == true;
+                    if (on == before[k]) continue;
+                    changed = true;
+                    lines[idx[k]] = (on ? "{camera 2} " : "") + CamMark.Replace(lines[idx[k]], "").TrimStart();
+                }
+                if (changed)
+                {
+                    BackupScript(scriptPath);
+                    File.WriteAllText(scriptPath, string.Join(nl, lines), new UTF8Encoding(false));
+                    double at = pos;
+                    LoadScriptFile(scriptPath, at);
+                    int n = boxes.Count(b => b.IsChecked == true);
+                    if (n > 0 && cfg.Camera2.Length == 0) Toast("Saved. Now pick the second camera: menu, Picture, Second camera.", 10);
+                    else if (n > 0 && OtherScreen() == null) Toast("Saved. With one screen the strip stays put: the words show (camera 2) where to turn.", 10);
+                    else Toast(n == 0 ? "Saved: no lines for the second camera" : "Saved: " + n + (n == 1 ? " line" : " lines") + " for the second camera", 6);
+                }
+                w.Close();
+            };
+            w.ShowDialog();
+        }
+
+        // Beside the second camera's file: which camera it was and when the reading was aimed at it.
+        void WriteCam2Info(Take t, double length)
+        {
+            try
+            {
+                if (t.Cam2 == null || t.File == null) return;
+                foreach (var sp in t.Cam2Spans) if (sp[1] < 0) sp[1] = length;
+                string dir = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(t.File), "cam2");
+                if (!File.Exists(System.IO.Path.Combine(dir, System.IO.Path.GetFileName(t.File)))) return;
+                string spans = string.Join(", ", t.Cam2Spans.Select(sp => "[" + sp[0].ToString("0.00", CultureInfo.InvariantCulture) + ", " + sp[1].ToString("0.00", CultureInfo.InvariantCulture) + "]"));
+                File.WriteAllText(System.IO.Path.Combine(dir, System.IO.Path.GetFileNameWithoutExtension(t.File) + ".json"),
+                    "{\"camera\": \"" + t.Cam2.Replace("\\", "/").Replace("\"", "'") + "\", \"spans\": [" + spans + "]}\n", new UTF8Encoding(false));
+            }
+            catch { }
         }
 
         void FillCameraMenu(MenuItem camMenu)
@@ -2010,7 +2229,7 @@ namespace Prompter
         void SaveSettings()
         {
             if (WindowState == WindowState.Normal && hwnd != IntPtr.Zero)
-            { var r = PxRect(); cfg.Left = r.L; cfg.Top = r.T; cfg.Width = r.R - r.L; cfg.Height = r.B - r.T; }
+            { var r = hopped ? hopHome : PxRect(); cfg.Left = r.L; cfg.Top = r.T; cfg.Width = r.R - r.L; cfg.Height = r.B - r.T; }
             cfg.LastScript = scriptPath; cfg.LastPos = pos;
             cfg.Save(appDir);
         }
@@ -2312,7 +2531,8 @@ namespace Prompter
                         int i = Math.Min(words.Count - 1, (int)pos);
                         var w = words[i];
                         double weight = 1 + (w.ParaEnd ? 1.2 : w.SentenceEnd ? 0.7 : w.Comma ? 0.3 : 0) + Math.Max(0, w.Norm.Length - 7) * 0.06
-                            + (i + 1 < words.Count && words[i + 1].PauseBefore ? 1.5 : 0);
+                            + (i + 1 < words.Count && words[i + 1].PauseBefore ? 1.5 : 0)
+                            + (i + 1 < words.Count && words[i + 1].Cam2 != w.Cam2 ? 3 : 0);   // a beat to turn to the other camera
                         pos += dt * cfg.Wpm / 60.0 / weight;
                     }
                     else if (cfg.Mode == "voice" && words.Count > 0)
@@ -2332,6 +2552,8 @@ namespace Prompter
                     }
                     break;
             }
+
+            UpdateHop();
 
             // scroll (or, in focus mode, show the phrase holding the current word)
             if (runs.Count > 0 && top != null)
@@ -2576,6 +2798,7 @@ namespace Prompter
                         take.File = parts.Length >= 4 ? parts[3] : file;
                         take.RecStart = DateTime.Now;
                         take.Recording = true;
+                        take.Cam2 = usedCamera2;
                         StartCountdown();
                     }
                     else { Toast("Recording failed: " + reply.Substring(Math.Min(4, reply.Length)), 8); state = State.Idle; take = null; }
@@ -2624,6 +2847,7 @@ namespace Prompter
                 {
                     state = State.Idle;
                     string file = t.File;
+                    WriteCam2Info(t, length);
                     if (t.Bad && file != null && File.Exists(file))
                     {
                         string bad = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(file),
@@ -2631,7 +2855,7 @@ namespace Prompter
                         try { File.Move(file, bad); file = bad; } catch { }
                     }
                     LogTake(t, file, length, readPct);
-                    Toast(reply.StartsWith("ok") ? "Take " + t.Number + " saved" + (t.Bad ? " as BAD" : "") + ": " + System.IO.Path.GetFileName(file)
+                    Toast(reply.StartsWith("ok") ? "Take " + t.Number + " saved" + (t.Bad ? " as BAD" : "") + (t.Cam2 != null ? " (two cameras)" : "") + ": " + System.IO.Path.GetFileName(file)
                                                  : "Stop failed: " + reply, 6);
                     // podcast: let go of the mic between takes. A headset whose mic stays open stays in call mode, and
                     // then nothing else plays through it (a take played back was silent). The next take reopens it.
@@ -3442,10 +3666,33 @@ namespace Prompter
         {
             if (preview != null) { ClosePreview(); return; }
             if (state != State.Idle) { Toast("Preview is off during a take (keep your eyes up)"); return; }
-            preview = new Window { Title = "Camera and framing", Width = 540, Height = 400, Topmost = true, WindowStyle = WindowStyle.ToolWindow,
+            preview = new Window { Title = "Camera and framing", Width = 540, Height = 430, Topmost = true, WindowStyle = WindowStyle.ToolWindow,
                 Background = Brushes.Black, ShowInTaskbar = false };
             previewImg = new Image { Stretch = Stretch.Uniform };
+            previewImg2 = new Image { Stretch = Stretch.Uniform, Margin = new Thickness(4, 0, 0, 0) };
             var g = new Grid(); g.Children.Add(previewImg);
+            var pics = new Grid();
+            pics.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            pics.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0) });
+            var g2 = new Grid(); g2.Children.Add(previewImg2);
+            g2.Children.Add(new TextBlock { Text = "Second camera", Foreground = Brushes.White, Background = new SolidColorBrush(Color.FromArgb(0x99, 0, 0, 0)), Padding = new Thickness(6, 2, 6, 2),
+                FontSize = 12, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(8, 4, 0, 0) });
+            Grid.SetColumn(g2, 1); pics.Children.Add(g); pics.Children.Add(g2);
+            Action showCam2 = () =>
+            {
+                bool two = usedCamera2 != null;
+                if (two == (pics.ColumnDefinitions[1].Width.Value > 0)) return;
+                pics.ColumnDefinitions[1].Width = two ? new GridLength(0.75, GridUnitType.Star) : new GridLength(0);
+                if (preview != null)
+                {
+                    preview.Width = two ? 900 : 540;
+                    // the wider window must not hang off the screen's edge
+                    IntPtr ph2 = new WindowInteropHelper(preview).Handle; RECT pr2; GetWindowRect(ph2, out pr2);
+                    var wa = System.Windows.Forms.Screen.FromHandle(ph2).WorkingArea;
+                    if (pr2.R > wa.Right) SetWindowPos(ph2, IntPtr.Zero, Math.Max(wa.Left, pr2.L - (pr2.R - wa.Right)), pr2.T, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+                }
+                if (!two) previewImg2.Source = null;
+            };
             var label = new TextBlock { Text = "Starting camera...", Foreground = Dim, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             g.Children.Add(label);
             previewLabel = label;
@@ -3459,9 +3706,14 @@ namespace Prompter
             var camRow = new DockPanel { Margin = new Thickness(10, 7, 10, 6), LastChildFill = false };
             camRow.Children.Add(new TextBlock { Text = "Camera", FontFamily = new FontFamily("Segoe UI Semibold"), FontSize = 13.5, Foreground = Future, VerticalAlignment = VerticalAlignment.Center });
             camRow.Children.Add(camBox); camRow.Children.Add(qBox);
+            var cam2Box = new ComboBox { MinWidth = 250, Margin = new Thickness(8, 0, 8, 0), FontFamily = uiF, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "A second camera recorded with every take, for cuts to another angle" };
+            var cam2Row = new DockPanel { Margin = new Thickness(10, 0, 10, 6), LastChildFill = false };
+            cam2Row.Children.Add(new TextBlock { Text = "Second camera", FontFamily = new FontFamily("Segoe UI Semibold"), FontSize = 13.5, Foreground = Future, VerticalAlignment = VerticalAlignment.Center });
+            cam2Row.Children.Add(cam2Box);
             var top = new StackPanel { Background = new SolidColorBrush(Color.FromRgb(0x10, 0x14, 0x16)) };
-            top.Children.Add(camRow); top.Children.Add(camHint);
-            var root = new DockPanel(); DockPanel.SetDock(top, Dock.Top); root.Children.Add(top); root.Children.Add(g);
+            top.Children.Add(camRow); top.Children.Add(cam2Row); top.Children.Add(camHint);
+            var root = new DockPanel(); DockPanel.SetDock(top, Dock.Top); root.Children.Add(top); root.Children.Add(pics);
             preview.Content = root;
             bool filling = false; string shown = null;
             Action fillCams = () => WithCameras(on =>
@@ -3471,9 +3723,16 @@ namespace Prompter
                 // a camera was plugged in or pulled out: move to the one that should be showing
                 string want = on.Contains(cfg.Camera) ? cfg.Camera : (on.Count > 0 ? on[0] : null);
                 if (want != null && usedCamera != null && usedCamera != want && state == State.Idle) ReopenCamera();
-                string sig = string.Join("|", on) + "#" + string.Join("|", gone) + "#" + cfg.Camera;
+                string sig = string.Join("|", on) + "#" + string.Join("|", gone) + "#" + cfg.Camera + "#" + cfg.Camera2;
                 if (sig == shown) return;
+                // the second camera was plugged in or pulled out: open the cameras again
+                if (shown != null && cfg.Camera2.Length > 0 && on.Contains(cfg.Camera2) != (usedCamera2 != null) && state == State.Idle) ReopenCamera();
                 shown = sig; filling = true; camBox.Items.Clear();
+                cam2Box.Items.Clear();
+                cam2Box.Items.Add(new ComboBoxItem { Content = "None: record one camera", Tag = "", IsSelected = cfg.Camera2.Length == 0 });
+                foreach (string n in on) if (n != cfg.Camera) cam2Box.Items.Add(new ComboBoxItem { Content = n, Tag = n, IsSelected = n == cfg.Camera2 });
+                if (cfg.Camera2.Length > 0 && !on.Contains(cfg.Camera2)) cam2Box.Items.Add(new ComboBoxItem { Content = cfg.Camera2 + "   (not connected)", Tag = cfg.Camera2, IsEnabled = false, IsSelected = true });
+                cam2Row.Visibility = on.Count > 1 || cfg.Camera2.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
                 foreach (string n in on) camBox.Items.Add(new ComboBoxItem { Content = n, Tag = n, IsSelected = n == cfg.Camera });
                 foreach (string n in gone) camBox.Items.Add(new ComboBoxItem { Content = n + "   (not connected)", Tag = n, IsEnabled = false, IsSelected = n == cfg.Camera });
                 filling = false;
@@ -3481,13 +3740,20 @@ namespace Prompter
                     : !on.Contains(cfg.Camera) ? "\"" + cfg.Camera + "\" is not connected, so this is " + on[0] + ". Plug it in and the picture switches to it."
                     : gone.Count > 0 ? gone[0] + " is not connected. Plug it in and you can pick it here."
                     : on.Count == 1 ? "This is the only camera connected. Plug in another and it appears in this list."
-                    : "Pick a camera and the picture below changes to it.";
+                    : cfg.Camera2.Length > 0 && on.Contains(cfg.Camera2) ? "Both cameras record every take. Tick the lines to say into the second one: menu, Script, Pick the lines for the second camera."
+                    : "Pick a camera and the picture below changes to it. A second camera records the same take from another angle.";
             });
             camBox.SelectionChanged += (s, e) =>
             {
                 var it = camBox.SelectedItem as ComboBoxItem;
                 if (filling || it == null || (string)it.Tag == cfg.Camera) return;
                 SetCamera((string)it.Tag);
+            };
+            cam2Box.SelectionChanged += (s, e) =>
+            {
+                var it = cam2Box.SelectedItem as ComboBoxItem;
+                if (filling || it == null || (string)it.Tag == cfg.Camera2) return;
+                SetCamera2((string)it.Tag);
             };
             qBox.SelectionChanged += (s, e) =>
             {
@@ -3509,6 +3775,7 @@ namespace Prompter
                 SetWindowPos(ph, IntPtr.Zero, x, r.T, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
             }
             string jpg = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_frame.jpg");
+            string jpg2 = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_frame2.jpg");
             Action snap = null;
             snap = () =>
             {
@@ -3527,7 +3794,23 @@ namespace Prompter
                         catch { }
                     }
                     else label.Text = reply;
-                    previewTimer.Start();
+                    showCam2();
+                    if (usedCamera2 == null) { previewTimer.Start(); return; }
+                    rec.Send("snap2 " + jpg2, reply2 =>
+                    {
+                        if (preview == null) return;
+                        if (reply2.StartsWith("ok"))
+                        {
+                            try
+                            {
+                                var bi2 = new BitmapImage();
+                                bi2.BeginInit(); bi2.CacheOption = BitmapCacheOption.OnLoad; bi2.StreamSource = new MemoryStream(File.ReadAllBytes(jpg2)); bi2.EndInit();
+                                previewImg2.Source = bi2;
+                            }
+                            catch { }
+                        }
+                        previewTimer.Start();
+                    });
                 });
             };
             previewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
@@ -3611,7 +3894,7 @@ namespace Prompter
         void Shutdown()
         {
             CompositionTarget.Rendering -= Tick;
-            if (take != null && take.Recording) { rec.Send("stop", null); LogTake(take, take.File, (DateTime.Now - take.RecStart).TotalSeconds, 0); }
+            if (take != null && take.Recording) { rec.Send("stop", null); WriteCam2Info(take, (DateTime.Now - take.RecStart).TotalSeconds); LogTake(take, take.File, (DateTime.Now - take.RecStart).TotalSeconds, 0); }
             take = null;
             ClosePreview();
             foreach (var w in blackouts) w.Close();

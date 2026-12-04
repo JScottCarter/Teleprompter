@@ -4,3 +4,4 @@ __pycache__/
 _build/
 looks/_active.txt
 voice/
+_to_delete/
