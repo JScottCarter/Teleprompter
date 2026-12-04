@@ -133,6 +133,8 @@ LOOK (G, between takes): grade a take like Lightroom
   wall). Pick one at the top of the buttons; Edit Take uses the picked look (looks\_active.txt). Save look saves
   the sliders into it (the old version goes to looks\_backups); New... saves them as a new named look.
   In a bright room keep Background Blur at 0: the blur smears the bright wall over everything and looks hazy.
+  Camera now and Live: every picture is shown with the depth made from that same picture (a depth helper stays
+  open while the camera is picked), so the blur follows you when you move and your face stays sharp.
   Find depth: needed once per take for the background blur (GPU, about 2 minutes per minute of video, stored in
   %LOCALAPPDATA%\Teleprompter\depth, outside OneDrive). Make graded video: <take>_graded.mp4 in the edit folder.
   The vignette is left out of the graded video on purpose: it goes on the final framed shot.

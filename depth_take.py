@@ -20,7 +20,59 @@ ap.add_argument("--depth-out", help="with --image: the depth .png to write")
 ap.add_argument("--out", help="default: %LOCALAPPDATA%/Teleprompter/depth")
 ap.add_argument("--size", type=int, default=960, help="width of the depth frames")
 ap.add_argument("--keep-frames", action="store_true")
+ap.add_argument("--serve", action="store_true", help="stay open for the Look window's live camera: one line of JSON "
+                '{"image": jpg, "out": png} in, "OK <png>" or "ERR <why>" out; starts with "READY"')
 a = ap.parse_args()
+
+
+def serve(size):
+    """The model is loaded once, so each snapshot's depth takes a fraction of a second instead of a new process."""
+    import json
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    import torch
+    from PIL import Image
+    from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+    name = "depth-anything/Depth-Anything-V2-Small-hf"
+    proc = AutoImageProcessor.from_pretrained(name)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    model = AutoModelForDepthEstimation.from_pretrained(name).to(dev).eval()
+    if dev == "cuda":
+        model = model.half()
+    print("READY", flush=True)
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            if req.get("quit"):
+                break
+            im = Image.open(req["image"]).convert("RGB")
+            im = im.resize((size, int(size * im.size[1] / im.size[0]) // 2 * 2), Image.LANCZOS)
+            W, H = im.size
+            cols = np.where(np.asarray(im.convert("L"), np.float32).mean(axis=0) > 8)[0]     # the picture, without side bars
+            x0, x1 = (int(cols[0]) + 2, int(cols[-1]) - 1) if len(cols) else (0, W)
+            inp = proc(images=[im], return_tensors="pt").to(dev)
+            if dev == "cuda":
+                inp["pixel_values"] = inp["pixel_values"].half()
+            with torch.no_grad():
+                pred = model(**inp).predicted_depth
+                pred = torch.nn.functional.interpolate(pred[:, None].float(), size=(H, W), mode="bicubic", align_corners=False)[:, 0]
+            d = pred[0].cpu().numpy()
+            d[:, :x0] = np.nan; d[:, x1:] = np.nan
+            lo, hi = np.nanpercentile(d, 2), np.nanpercentile(d, 95)
+            d = (np.nan_to_num(d, nan=lo) - lo) / max(1e-6, hi - lo)
+            tmp = req["out"] + ".tmp.png"
+            Image.fromarray((np.clip(d, 0, 1) * 255).astype(np.uint8)).save(tmp)
+            os.replace(tmp, req["out"])
+            print("OK " + req["out"], flush=True)
+        except Exception as e:
+            print("ERR " + str(e).replace("\n", " "), flush=True)
+
+
+if a.serve:
+    serve(a.size)
+    sys.exit(0)
 
 if a.image:
     if not a.depth_out:

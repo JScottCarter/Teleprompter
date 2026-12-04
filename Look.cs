@@ -142,7 +142,9 @@ namespace Prompter
         }
         readonly Action<string, Action<string>> snapshot;   // (jpg path, reply "ok..." or "err ...") from the strip's camera
         public event Action<bool> LiveChanged;              // the strip skips the light box flash for Live snapshots
-        bool camMode, snapping; string camJpg, camDepth; int snapN; Process camDepthJob;
+        bool camMode, snapping; string camJpg, camDepth; int snapN;
+        // depth for the camera's background blur: one helper that stays open, so depth comes with every picture
+        Process depthProc; bool depthReady, depthBusy; string depthJpg, depthPng; int depthN;
         CheckBox liveBox; Button snapBtn; DispatcherTimer liveTimer;
         readonly LookServer server = new LookServer();
         readonly Dictionary<string, Slider> sliders = new Dictionary<string, Slider>();
@@ -170,7 +172,7 @@ namespace Prompter
             LoadLook();
             FillLooks();
             FillTakes();
-            Closed += (s, e) => { server.Stop(); if (liveTimer != null) liveTimer.Stop(); try { if (camDepthJob != null && !camDepthJob.HasExited) camDepthJob.Kill(); } catch { } };
+            Closed += (s, e) => { server.Stop(); if (liveTimer != null) liveTimer.Stop(); StopDepthServer(); };
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape) Close(); };
         }
 
@@ -477,7 +479,7 @@ namespace Prompter
         void OpenTake(string path)
         {
             if (path == take && server.Running && server.Source == path) return;
-            camMode = false; liveBox.IsChecked = false; ShowCamControls();
+            camMode = false; liveBox.IsChecked = false; ShowCamControls(); StopDepthServer();
             take = path; ready = false; timeSlider.IsEnabled = false;
             SetStatus("Starting Blender for " + System.IO.Path.GetFileName(path) + " (about 15 s the first time)...");
             if (!File.Exists(blender)) { SetStatus("Blender not found: " + blender); return; }
@@ -512,7 +514,7 @@ namespace Prompter
                     if (autoStep > 0 && l.Substring(3).Trim() == autoWait) { AutoStep(); return; }
                     if (camMode)
                         SetStatus("Camera, " + DateTime.Now.ToString("HH:mm:ss") + (beforeBtn.IsChecked == true ? "  (before)" : "") +
-                            (camDepth == null ? (camDepthJob != null ? "   Finding depth for the background blur..." : "") : ""));
+                            (camDepth == null ? (depthProc != null ? "   Getting depth ready for the background blur..." : "") : ""));
                     else
                         SetStatus(System.IO.Path.GetFileName(take) + " at " + Clock(timeSlider.Value) + (beforeBtn.IsChecked == true ? "  (before)" : "") +
                             (hasDepth ? "" : "   Background blur needs depth: click \"Find depth\"."));
@@ -734,44 +736,87 @@ namespace Prompter
                 snapping = false;
                 if (!reply.StartsWith("ok")) { SetStatus("Camera: " + reply); liveBox.IsChecked = false; return; }
                 if (!camMode) return;
-                camJpg = jpg;
-                if (!server.Running || server.Source != "camera")
+                bool starting = !server.Running || server.Source != "camera";
+                if (starting)
                 {
-                    ready = false;
+                    camJpg = jpg; camDepth = null; ready = false;
                     server.Line -= OnLine; server.Line += OnLine;
                     server.Start(blender, System.IO.Path.Combine(appDir, "grade_take.py"), "--image \"" + jpg + "\"", lookFile, "camera");
                     SetStatus("Starting Blender (a few seconds)...");
                 }
-                else Render();
-                // depth for the background blur: a fresh one for a manual snapshot, or when Live has none running
-                if ((withDepth || camDepthJob == null) && File.Exists(python)) StillDepth(jpg);
+                StartDepthServer();
+                // A picture is only shown together with the depth made from it. Depth from an earlier picture blurs
+                // by where he was then: lean forward and the face went soft.
+                if (depthReady) { if (!depthBusy) AskDepth(jpg); }          // busy: this picture is skipped
+                else if (!starting) { camJpg = jpg; camDepth = NoDepth(); Render(); }   // no depth yet: the picture alone, no blur
             });
         }
 
-        void StillDepth(string jpg)
+        static string NoDepth()
+        {   // grade_take.py's all-white stand-in: everything in focus
+            string f = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_no_depth.png");
+            return File.Exists(f) ? f : null;
+        }
+
+        void StartDepthServer()
         {
-            if (camDepthJob != null) return;
-            string png = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_look_cam_depth_" + snapN + ".png");
-            var psi = new ProcessStartInfo(python, "-u \"" + System.IO.Path.Combine(appDir, "depth_take.py") + "\" --image \"" + jpg + "\" --depth-out \"" + png + "\"");
-            psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
+            if (depthProc != null && !depthProc.HasExited) return;
+            if (!File.Exists(python)) return;
+            depthReady = false; depthBusy = false;
+            var psi = new ProcessStartInfo(python, "-u \"" + System.IO.Path.Combine(appDir, "depth_take.py") + "\" --serve");
+            psi.UseShellExecute = false; psi.CreateNoWindow = true;
+            psi.RedirectStandardInput = true; psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
             psi.EnvironmentVariables["HF_HOME"] = hfHome; psi.EnvironmentVariables["HF_HUB_OFFLINE"] = "1";
             psi.EnvironmentVariables["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"; psi.EnvironmentVariables["TRANSFORMERS_VERBOSITY"] = "error";
             Process p;
             try { p = Process.Start(psi); } catch { return; }
-            try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
-            camDepthJob = p;
+            depthProc = p;
             new Thread(() => { try { while (p.StandardError.ReadLine() != null) { } } catch { } }) { IsBackground = true }.Start();
             new Thread(() =>
             {
-                try { while (p.StandardOutput.ReadLine() != null) { } } catch { }
-                p.WaitForExit();
-                bool ok = p.ExitCode == 0 && File.Exists(png);
-                Dispatcher.BeginInvoke(new Action(() =>
+                string l;
+                try
                 {
-                    camDepthJob = null;
-                    if (ok && camMode) { camDepth = png; Render(); }
-                }));
+                    while ((l = p.StandardOutput.ReadLine()) != null)
+                    {
+                        if (!(l.StartsWith("READY") || l.StartsWith("OK ") || l.StartsWith("ERR "))) continue;
+                        string line = l;
+                        Dispatcher.BeginInvoke(new Action(() => OnDepthLine(p, line)));
+                    }
+                }
+                catch { }
+                Dispatcher.BeginInvoke(new Action(() => { if (depthProc == p) { depthProc = null; depthReady = false; depthBusy = false; } }));
             }) { IsBackground = true }.Start();
+        }
+
+        void StopDepthServer()
+        {
+            var p = depthProc; depthProc = null; depthReady = false; depthBusy = false;
+            try { if (p != null && !p.HasExited) p.Kill(); } catch { }
+        }
+
+        void AskDepth(string jpg)
+        {
+            depthN = (depthN + 1) % 4;
+            depthJpg = jpg; depthPng = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_look_cam_depth_" + depthN + ".png");
+            var js = new JavaScriptSerializer();
+            try
+            {
+                depthProc.StandardInput.WriteLine("{\"image\": " + js.Serialize(jpg) + ", \"out\": " + js.Serialize(depthPng) + "}");
+                depthProc.StandardInput.Flush(); depthBusy = true;
+            }
+            catch { depthBusy = false; camJpg = jpg; camDepth = NoDepth(); Render(); }
+        }
+
+        void OnDepthLine(Process p, string l)
+        {
+            if (p != depthProc || !camMode) return;
+            if (l.StartsWith("READY")) { depthReady = true; if (camJpg != null) AskDepth(camJpg); return; }
+            if (!depthBusy) return;
+            depthBusy = false;
+            // the picture and its own depth go to Blender together; if depth failed, the picture goes alone with no blur
+            camJpg = depthJpg; camDepth = l.StartsWith("OK ") && File.Exists(depthPng) ? depthPng : NoDepth();
+            Render();
         }
 
         void UpdateDepthNote()
