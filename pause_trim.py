@@ -9,7 +9,8 @@ Every pause is found in the audio itself, then Whisper's words say what kind it 
 A pause is only ever shortened, never stretched, and one within 0.1 s of its target is left alone. The cut comes out of
 the middle of the pause, so the room tone on both sides stays, with a 10 ms crossfade at the join.
 Misspeaks are NOT cut, only listed in the report with their time in the new file: a word or phrase said twice in a
-row, and (with --script) every place the words differ from the script. Whisper tidies small slips, so listen once.
+row (checked against a second, literal model, literal_words.py, and marked real / probably not), and (with --script)
+every place the words differ from the script. Whisper tidies small slips, so listen once.
 --dry writes nothing and prints the cuts as "start end" seconds (for audacity_ctl.py cut).
 Set HF_HOME=<tts>\\hf-cache (and HF_HUB_OFFLINE=1). Make Podcast runs this unless --no-trim.
 """
@@ -101,8 +102,32 @@ i = 0
 while i < len(ws):
     hit = next((k for k in (4, 3, 2, 1) if i + 2 * k <= len(ws) and [w for _, w in ws[i:i + k]] == [w for _, w in ws[i + k:i + 2 * k]]), 0)
     if hit:
-        flags.append((ws[i][0], 'said twice: "%s"' % " ".join(w for _, w in ws[i:i + hit]))); i += 2 * hit
+        flags.append((ws[i][0], 'said twice: "%s"' % " ".join(w for _, w in ws[i:i + hit]), [w for _, w in ws[i:i + hit]])); i += 2 * hit
     else: i += 1
+# second opinion: wav2vec2 writes the sounds as made, with no tidying (literal_words.py). A repeat both models heard
+# is almost certainly real; one only Whisper heard is usually Whisper stuttering, not you.
+try:
+    from literal_words import literal_words
+    lw = [(t0, norm(w)) for t0, t1, w in literal_words(x, sr) if norm(w)]
+except Exception as e:
+    lw = None; print("literal check skipped (%s)" % str(e).splitlines()[0][:120])
+if lw is not None:
+    def lit_repeat(t, k):
+        near = [w for tt, w in lw if t - 2.0 <= tt <= t + 3.0 + k]
+        return any(near[j:j + k] == near[j + k:j + 2 * k] for j in range(len(near) - 2 * k + 1))
+    done = []
+    for t, what, rw in flags:
+        both = lit_repeat(t, len(rw))
+        done.append((t, what + ("  (both models heard it: real)" if both else "  (Whisper only: probably not a stumble)")))
+    j = 0
+    while j < len(lw) - 1:
+        hit = next((k for k in (3, 2, 1) if j + 2 * k <= len(lw) and [w for _, w in lw[j:j + k]] == [w for _, w in lw[j + k:j + 2 * k]]), 0)
+        if hit and not any(abs(t - lw[j][0]) < 3.0 for t, _ in done):
+            done.append((lw[j][0], 'said twice: "%s"  (literal model only: check)' % " ".join(w for _, w in lw[j:j + hit])))
+        j += 2 * hit if hit else 1
+    flags = done
+else:
+    flags = [(t, what) for t, what, _ in flags]
 if a.script and os.path.exists(a.script):
     sc = [norm(w) for w in re.sub(r"\[[^\]]*\]", " ", re.sub(r"\{[^}]*\}|//|-", " ", open(a.script, encoding="utf-8-sig").read())).split()]
     sc = [w for w in sc if w]
