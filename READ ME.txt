@@ -20,6 +20,12 @@ RECORD A TAKE
   B                    Mark the take as bad (the file gets _BAD).   M / Ctrl+Alt+M  drop a marker.
   The Ctrl+Alt keys work from any window. F8 / F10 / F9 do the same, but on this laptop they may need Fn.
   Drag the strip to move it at any time, even mid-take.
+  Ctrl+Down makes the strip one line taller (more of what comes next), Ctrl+Up one line shorter. Also in menu > Text.
+  Or drag any edge of the strip, or the grip in its bottom right corner. Dragging the middle moves the strip.
+  After each take the strip shows a review card: whether the sound is good, quiet, too loud or silent, the take
+  drawn as a waveform, and Play (click the waveform to play from that point). Keep goes back to the script,
+  Record again starts a new take, Bad take renames the file with _BAD. Any time: menu > Takes > Review the last
+  take. Switch the card off in menu > Takes > Show that review after every take.
 
 WHERE THE TAKES GO
   Next to the script, in a "takes" folder: <name>_take_01.mp4, _take_02.mp4 ... (never overwritten).
@@ -111,6 +117,7 @@ FILES
                     optional burned-in captions (--burn) and voice cleanup (--clean)
   voice_clean.py    EQ, "air" and room tone for band-limited mics (--profile: a sound check's settings instead)
   Podcast.cs        the Sound check window (N)     sound_check.py  compares the mics and chooses the settings
+  Review.cs         the take review card (sound verdict, waveform, playback)
   voice_chain.py    measures a voice and applies a profile: low cut, noise reduction, tone, de-esser, compressor, air
   voice\            sound check results, one per mic (local, not in git)
   voice_blend.py    blends a second mic's top end into a podcast take
@@ -188,7 +195,15 @@ PODCAST (audio only)
   and blends them (it says BLEND ok, or BLEND skipped and uses the main mic if they do not line up).
   Switch it off or on later: menu > Sound > Blend. For one build only: add --no-blend in Make Podcast.bat.
   If you run a sound check again, the blend needs both mics ticked there.
+  Music: drop music files onto Make Podcast.bat together with the takes. A file named music... is a piece the
+  listener hears on its own: it plays after part 1 (up to --music-len seconds, 10 minutes unless you change it), fading in over 1 s and out over 4 s, and
+  part 2 comes back in under the end of the fade. A file named bed... plays quietly under your voice, looped.
+  Change it on the MUSIC line in Make Podcast.bat: --music-after 2 (after which part), --music-start 30 and
+  --music-len 90 (which stretch, seconds), --music-db -2 (level against the voice), --bed-db -24 (how far under
+  the voice), --bed-parts 1 (only under those parts). The voice without music is podcast\_build\podcast_voice_only.wav.
+  Music is mixed to mono. Only use music you have the right to use.
   Record each segment as its own script (name them ..._part1.txt, ..._part2.txt) so a stumble only costs that part.
+  Or without dragging: menu > Takes > "Build the podcast from takes...", pick the takes (and music) in the file window.
   Pick the best take of each part and drag them all onto "Make Podcast.bat". It trims each take to the first and last
   word (skipping the countdown), joins them with a short pause, cleans the voice, sets -16 LUFS and writes
   podcast.wav + podcast.mp3 in a "podcast" folder beside the takes. The last line shows the length vs 7-9 minutes.

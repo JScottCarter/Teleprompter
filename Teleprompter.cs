@@ -38,6 +38,7 @@ namespace Prompter
         public int Tail = 3;                  // seconds kept rolling after the last word / stop (the edit keeps 1 s of it)
         public bool Record = true;
         public bool Podcast = false;          // audio only: no camera, lossless WAV takes, no blackout or screen light (D)
+        public bool ReviewTakes = true;       // after each take, show the review card (sound verdict, playback)
         public string Camera = "Samsung SlimFit Cam";
         public string Quality = "1080";
         public string Mic = "";               // recording mic; empty = Windows default
@@ -1149,6 +1150,27 @@ namespace Prompter
             calibBox = new Border { Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x07, 0x2E, 0x2D)), Child = cg, Visibility = Visibility.Collapsed };
             textArea.Children.Add(calibBox);
 
+            // the card shown after each take: is the sound usable, and play it back (Review.cs)
+            review = new TakeReview();
+            review.Again += Restart;
+            review.Folder += OpenTakesFolder;
+            review.Bad += () =>
+            {
+                string f = review.File;
+                if (f == null || !File.Exists(f)) return;
+                if (System.IO.Path.GetFileNameWithoutExtension(f).EndsWith("_BAD")) { Toast("Already marked BAD"); return; }
+                string bad = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(f), System.IO.Path.GetFileNameWithoutExtension(f) + "_BAD" + System.IO.Path.GetExtension(f));
+                try
+                {
+                    File.Move(f, bad);
+                    AppendLog(new[] { "", System.IO.Path.GetFileName(bad), DateTime.Now.ToString("s"), "", "", "", "BAD (marked after)", "" });
+                    review.SetHeading(System.IO.Path.GetFileName(bad) + "  (marked BAD)", bad);
+                    Toast("Marked BAD: it will be left out");
+                }
+                catch (Exception ex) { Toast("Could not rename: " + ex.Message); }
+            };
+            textArea.Children.Add(review);
+
             Grid.SetRow(textArea, 0); grid.Children.Add(textArea);
 
             // status bar
@@ -1167,6 +1189,10 @@ namespace Prompter
             mainBtn = Pill("●  Record", Coral, () => { if (state == State.Idle) StartPause(); else StopTake(); });
             againBtn = Pill("↺  Start over", Dim, Restart);
             DockPanel.SetDock(recDot, Dock.Left); DockPanel.SetDock(statusLeft, Dock.Left); DockPanel.SetDock(micDot, Dock.Left);
+            // a grip in the corner to drag the strip bigger or smaller (the hit test in WndProc makes the whole corner a resize handle)
+            var grip = new System.Windows.Shapes.Path { Data = Geometry.Parse("M14,2 L2,14 M14,7 L7,14 M14,12 L12,14"), Stroke = Future, StrokeThickness = 1.6,
+                Opacity = 0.75, Width = 16, Height = 16, VerticalAlignment = VerticalAlignment.Bottom, ToolTip = "Drag to resize the strip" };
+            DockPanel.SetDock(grip, Dock.Right); bar.Children.Add(grip);
             DockPanel.SetDock(statusMode, Dock.Left); DockPanel.SetDock(statusMid, Dock.Left); DockPanel.SetDock(menuBtn, Dock.Right);
             DockPanel.SetDock(mainBtn, Dock.Right); DockPanel.SetDock(againBtn, Dock.Right);
             bar.Children.Add(recDot); bar.Children.Add(statusLeft); bar.Children.Add(micDot); bar.Children.Add(statusMode);
@@ -1185,25 +1211,100 @@ namespace Prompter
                 if (clickThrough || hwnd == IntPtr.Zero) return;
                 POINT p; GetCursorPos(out p);
                 var r = PxRect();
-                dragFrom = p; dragWin = new System.Drawing.Point(r.L, r.T); dragging = true;
+                dragFrom = p; dragWin = new System.Drawing.Point(r.L, r.T); dragRect = r; dragging = true;
+                sizing = EdgeAt(p);      // 0 = the middle: move the strip. An edge or the corner grip: resize it.
                 CaptureMouse(); e.Handled = true;
             };
             MouseMove += (s, e) =>
             {
-                if (!dragging) return;
-                if ((GetAsyncKeyState(0x01) & 0x8000) == 0) { dragging = false; ReleaseMouseCapture(); SaveSoon(); return; }  // button already up
                 POINT p; GetCursorPos(out p);
-                SetWindowPos(hwnd, IntPtr.Zero, dragWin.X + p.X - dragFrom.X, dragWin.Y + p.Y - dragFrom.Y, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+                if (!dragging) { if (!clickThrough && hwnd != IntPtr.Zero) Cursor = EdgeCursor(EdgeAt(p)); return; }
+                if ((GetAsyncKeyState(0x01) & 0x8000) == 0) { dragging = false; ReleaseMouseCapture(); SaveSoon(); return; }  // button already up
+                int dx = p.X - dragFrom.X, dy = p.Y - dragFrom.Y;
+                if (sizing == 0)
+                { SetWindowPos(hwnd, IntPtr.Zero, dragWin.X + dx, dragWin.Y + dy, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE); return; }
+                double k = PxScale(); int minW = (int)(MinWidth * k), minH = (int)(MinHeight * k);
+                int L = dragRect.L, T = dragRect.T, R = dragRect.R, B = dragRect.B;
+                if ((sizing & 1) != 0) L = Math.Min(L + dx, R - minW);
+                if ((sizing & 2) != 0) R = Math.Max(R + dx, L + minW);
+                if ((sizing & 4) != 0) T = Math.Min(T + dy, B - minH);
+                if ((sizing & 8) != 0) B = Math.Max(B + dy, T + minH);
+                SetWindowPos(hwnd, IntPtr.Zero, L, T, R - L, B - T, SWP_NOZORDER | SWP_NOACTIVATE);
             };
-            MouseLeftButtonUp += (s, e) => { if (dragging) { dragging = false; ReleaseMouseCapture(); SaveSoon(); FollowBlackout(); } };
+            MouseLeftButtonUp += (s, e) => { if (dragging) { dragging = false; ReleaseMouseCapture(); layoutDirty = true; SaveSoon(); FollowBlackout(); } };
             LostMouseCapture += (s, e) => { dragging = false; };
+            MouseLeave += (s, e) => { if (!dragging) Cursor = null; };
         }
 
         [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
         [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
-        bool dragging; POINT dragFrom; System.Drawing.Point dragWin;
+        bool dragging; POINT dragFrom; System.Drawing.Point dragWin; RECT dragRect; int sizing;
+
+        double PxScale() { var r = PxRect(); return ActualWidth > 0 ? (r.R - r.L) / ActualWidth : 1; }
+
+        // Which edge of the strip a screen point is on: 1 left, 2 right, 4 top, 8 bottom (added up at a corner), 0 = none.
+        // Done by hand because the window has no Windows frame, so Windows will not resize it for us.
+        int EdgeAt(POINT p)
+        {
+            var r = PxRect(); double k = PxScale();
+            int e = (int)(9 * k), g = (int)(28 * k), c = (int)(18 * k), z = 0;
+            if (p.X >= r.R - g && p.Y >= r.B - g) return 2 | 8;      // the drawn grip
+            if (p.X < r.L + e) z |= 1; else if (p.X >= r.R - e) z |= 2;
+            if (p.Y < r.T + (int)(5 * k)) z |= 4; else if (p.Y >= r.B - e) z |= 8;
+            if ((z & 12) != 0 && (z & 3) == 0) { if (p.X < r.L + c) z |= 1; else if (p.X >= r.R - c) z |= 2; }      // near a corner along the top or bottom
+            return z;
+        }
+
+        static Cursor EdgeCursor(int z)
+        {
+            if (z == 0) return null;
+            if (z == (1 | 4) || z == (2 | 8)) return Cursors.SizeNWSE;
+            if (z == (2 | 4) || z == (1 | 8)) return Cursors.SizeNESW;
+            return (z & 3) != 0 ? Cursors.SizeWE : Cursors.SizeNS;
+        }
         Border mainBtn, againBtn;
+        TakeReview review;
+
+        void ShowReview(string file, int number, double length, bool bad)
+        {
+            if (file == null || !File.Exists(file)) return;
+            if (((Border)help.Tag).Visibility == Visibility.Visible) ToggleHelp();
+            review.Show(file, (number > 0 ? "Take " + number + ":  " : "") + System.IO.Path.GetFileName(file) + (bad ? "  (BAD)" : ""), length);
+        }
+
+        // The newest take in the takes folder, whatever script it was read from.
+        void ReviewLast()
+        {
+            if (state != State.Idle) { Toast("Stop the take first"); return; }
+            string dir = TakesDir();
+            var last = !Directory.Exists(dir) ? null : new DirectoryInfo(dir).GetFiles("*_take_*")
+                .Where(f => f.Extension.ToLowerInvariant() == ".mp4" || f.Extension.ToLowerInvariant() == ".wav")
+                .OrderByDescending(f => f.LastWriteTime).FirstOrDefault();
+            if (last == null) { Toast("No takes yet in " + dir, 6); return; }
+            var m = Regex.Match(last.Name, @"_take_(\d+)"); int n = 0; if (m.Success) int.TryParse(m.Groups[1].Value, out n);
+            ShowReview(last.FullName, n, 0, last.Name.Contains("_BAD."));
+        }
+
+        // Make Podcast without dragging files: pick the takes (and music) in a file window, the build runs in its own window.
+        void BuildPodcast()
+        {
+            if (state != State.Idle) { Toast("Stop the take first"); return; }
+            string bat = System.IO.Path.Combine(appDir, "Make Podcast.bat");
+            if (!File.Exists(bat)) { Toast("Make Podcast.bat is missing from " + appDir, 8); return; }
+            review.StopPlayer();
+            var dlg = new Microsoft.Win32.OpenFileDialog { Multiselect = true, Filter = "Takes and music|*.wav;*.mp3;*.m4a;*.flac|All files|*.*",
+                Title = "Build the podcast: pick one take per part (hold Ctrl to pick several). A music... or bed... file can be picked too." };
+            string dir = TakesDir(); if (Directory.Exists(dir)) dlg.InitialDirectory = dir;
+            if (dlg.ShowDialog(this) != true || dlg.FileNames.Length == 0) return;
+            try
+            {
+                Process.Start(new ProcessStartInfo { FileName = bat, Arguments = string.Join(" ", dlg.FileNames.Select(f => "\"" + f + "\"")), UseShellExecute = true,
+                    WorkingDirectory = appDir });
+                Toast("Building the podcast from " + dlg.FileNames.Length + " file" + (dlg.FileNames.Length == 1 ? "" : "s") + ": watch the black window", 8);
+            }
+            catch (Exception ex) { Toast("Could not start the build: " + ex.Message, 8); }
+        }
 
         Border Pill(string label, Brush color, Action click)
         {
@@ -1230,7 +1331,7 @@ namespace Prompter
             "Esc, Ctrl+Alt+S\tSTOP the take (keeps rolling 2 s, then saves). Or click Stop on the strip.\n" +
             "Home, Ctrl+Alt+N\tStart over from the top as a NEW take (saves the current one).\n" +
             "F8 / F10 / F9\tRecord / stop / start over (on this laptop you may need to hold Fn).\n" +
-            "Drag the strip\tMove it any time, also during a take.\n" +
+            "Drag the strip\tMove it any time, also during a take. Drag an edge or the corner grip to resize it.\n" +
             "B\t\tMark this take as bad (file gets _BAD).\n" +
             "M, Ctrl+Alt+M\tDrop a marker (time is written to the take log).\n" +
             "V\t\tFollow: voice > steady speed > manual.\n" +
@@ -1316,6 +1417,8 @@ namespace Prompter
             text.Items.Add(item("Smaller", "Ctrl -", () => SetFont(cfg.FontSize - 4)));
             text.Items.Add(new Separator());
             text.Items.Add(tick("Focus: one phrase under the lens", "F", () => cfg.Focus, ToggleFocus));
+            text.Items.Add(item("Taller strip: show one more line ahead", "Ctrl+Down", () => StripLines(1)));
+            text.Items.Add(item("Shorter strip: one line less", "Ctrl+Up", () => StripLines(-1)));
             text.Items.Add(tick("Centre the lines", "", () => cfg.Center, () => { cfg.Center = !cfg.Center; ApplyFont(); SaveSoon(); }));
             text.Items.Add(tick("Mirror", "X", () => cfg.Mirror, ToggleMirror));
             text.Items.Add(new Separator());
@@ -1369,6 +1472,10 @@ namespace Prompter
 
             // ---- takes
             var takes = new MenuItem { Header = "Takes" };
+            takes.Items.Add(item("Review the last take: play it, check its sound", "", ReviewLast));
+            takes.Items.Add(tick("Show that review after every take", "", () => cfg.ReviewTakes, () => { cfg.ReviewTakes = !cfg.ReviewTakes; SaveSoon(); }));
+            takes.Items.Add(item("Build the podcast from takes...", "", BuildPodcast));
+            takes.Items.Add(new Separator());
             takes.Items.Add(item("Open the takes folder", "T", OpenTakesFolder));
             takes.Items.Add(item("Mark the take as bad", "B", MarkBad));
             takes.Items.Add(item("Drop a marker", "M", Mark));
@@ -1656,16 +1763,6 @@ namespace Prompter
                 }
                 handled = true;
             }
-            else if (msg == 0x0084 && !clickThrough)   // WM_NCHITTEST: resize from the edges
-            {
-                long v = lp.ToInt64();
-                var p = PointFromScreen(new Point(unchecked((short)(v & 0xFFFF)), unchecked((short)((v >> 16) & 0xFFFF))));
-                const double e = 8;
-                bool l = p.X < e, r = p.X > ActualWidth - e, b = p.Y > ActualHeight - e, t = p.Y < 4;
-                int hit = 0;
-                if (b && l) hit = 16; else if (b && r) hit = 17; else if (l) hit = 10; else if (r) hit = 11; else if (b) hit = 15; else if (t) hit = 12;
-                if (hit != 0) { handled = true; return new IntPtr(hit); }
-            }
             else if (msg == 0x0232) { SaveSoon(); FollowBlackout(); }   // WM_EXITSIZEMOVE (follow the strip to another screen)
             else if (msg == 0x8001)                    // WM_APP+1: remote key
             {
@@ -1673,6 +1770,17 @@ namespace Prompter
                 handled = true;
             }
             return IntPtr.Zero;
+        }
+
+        // Make the strip one text line taller or shorter. It grows downward, so the reading line stays under the lens.
+        void StripLines(int delta)
+        {
+            double step = text.LineHeight > 0 ? text.LineHeight : cfg.FontSize * 1.22;
+            double max = SystemParameters.VirtualScreenHeight;
+            double h = Math.Max(MinHeight, Math.Min(max, ActualHeight + delta * step));
+            if (Math.Abs(h - ActualHeight) < 1) { Toast(delta > 0 ? "The strip is as tall as it goes" : "The strip is as short as it goes"); return; }
+            Height = h; layoutDirty = true; SaveSoon();
+            Toast((delta > 0 ? "Taller" : "Shorter") + " strip (Ctrl+Down / Ctrl+Up)");
         }
 
         void ToggleClickThrough()
@@ -1723,8 +1831,13 @@ namespace Prompter
                 if (words[i].PauseBefore)
                     text.Inlines.Add(new Run("‖ ") { Foreground = Coral });
                 if (words[i].Cue != null)
-                    text.Inlines.Add(new Run("(" + words[i].Cue + ") ") { Foreground = Coral, FontStyle = FontStyles.Italic,
-                        FontWeight = FontWeights.SemiBold, FontSize = cfg.FontSize * 0.55, BaselineAlignment = BaselineAlignment.Center });
+                {
+                    text.Inlines.Add(new Run("(" + words[i].Cue + ")" + (cfg.Focus ? "" : " ")) { Foreground = Coral, FontStyle = FontStyles.Italic,
+                        FontWeight = FontWeights.SemiBold, FontSize = cfg.FontSize * (cfg.Focus ? 0.45 : 0.55), BaselineAlignment = BaselineAlignment.Center });
+                    // focus mode: the note gets its own small line above the phrase. Beside the words it made the line
+                    // wider than the strip and the last words were cut off.
+                    if (cfg.Focus) text.Inlines.Add(new LineBreak());
+                }
                 var r = new Run(words[i].Text + " ");
                 runs.Add(r); text.Inlines.Add(r);
                 if (i == words.Count - 1) continue;
@@ -2105,7 +2218,8 @@ namespace Prompter
         {
             if (state == State.Idle)
             {
-                if (calibBox.Visibility == Visibility.Visible) ToggleCalibrate();
+                if (review.IsOpen) review.Close();
+                else if (calibBox.Visibility == Visibility.Visible) ToggleCalibrate();
                 else if (((Border)help.Tag).Visibility == Visibility.Visible) ToggleHelp();
                 return;
             }
@@ -2126,6 +2240,7 @@ namespace Prompter
         {
             if (words.Count == 0) { Toast("Load a script first (O, drop a file, or Ctrl+V)"); return; }
             if (pos >= words.Count) pos = 0;
+            review.Close();
             takeCount = NextTakeNumber();
             take = new Take { Number = takeCount };
             shownCur = -2;
@@ -2209,7 +2324,11 @@ namespace Prompter
                     LogTake(t, file, length, readPct);
                     Toast(reply.StartsWith("ok") ? "Take " + t.Number + " saved" + (t.Bad ? " as BAD" : "") + ": " + System.IO.Path.GetFileName(file)
                                                  : "Stop failed: " + reply, 6);
+                    // podcast: let go of the mic between takes. A headset whose mic stays open stays in call mode, and
+                    // then nothing else plays through it (a take played back was silent). The next take reopens it.
+                    if (cfg.Podcast) { rec.Send("release", null); rec.InitCamera = null; }
                     if (then != null) then();
+                    else if (reply.StartsWith("ok") && cfg.ReviewTakes) ShowReview(file, t.Number, length, t.Bad);
                 });
             }
             else
@@ -3080,6 +3199,8 @@ namespace Prompter
                 else if (k == Key.Q) Close();
                 else if (k == Key.OemPlus || k == Key.Add) SetFont(cfg.FontSize + 4);
                 else if (k == Key.OemMinus || k == Key.Subtract) SetFont(cfg.FontSize - 4);
+                else if (k == Key.Down) StripLines(1);
+                else if (k == Key.Up) StripLines(-1);
                 else handled = false;
                 return handled;
             }

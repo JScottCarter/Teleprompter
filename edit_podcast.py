@@ -3,6 +3,8 @@
 blender.exe -b --factory-startup -P edit_podcast.py -- --seg <take1.mp4> --seg "<take2.mp4>@3.5-140.2" [...]
     [--out <folder>] [--name <base>] [--lufs -16] [--gap 0.6] [--clean] [--profile voice.json] [--target 7-9]
     [--no-trim] [--script script.txt] [--no-blend]
+    [--music song.mp3 --music-after 1 --music-start 0 --music-len 120 --music-db -2]
+    [--bed bed.mp3 --bed-db -24 --bed-parts 1,3]
 
 --seg      one recorded segment, in playback order. Plain path = auto-trim to the first and last word
            (same detection as edit_take.py). path@start-end = exact seconds; either side may be empty ("@-140").
@@ -17,6 +19,13 @@ blender.exe -b --factory-startup -P edit_podcast.py -- --seg <take1.mp4> --seg "
            _build\<name>_untrimmed.wav. Needs the tts venv (Whisper).
 --no-blend use the take's own mic only. Otherwise a take with a second-mic recording (takes\air\<same name>, made in
            podcast mode when the sound check found a mic that hears higher) gets that mic's top end blended in.
+--music    a piece the listener hears on its own: --music-len seconds of it from --music-start, placed after segment
+           --music-after (0 = before the first). It fades in over 1 s and out over 4 s, and the next segment comes in
+           under the last 2 s of the fade. --music-db is its loudness against the voice (-2 = a touch quieter).
+--bed      music under the voice, looped, --bed-db below the voice (-24 is quiet, -18 is present), with 2 s fades at
+           the ends of each segment. --bed-parts 1,3 = only under those segments (default: all).
+           With --sort (drag and drop) a dropped file named music*.* is the --music piece and bed*.* the --bed.
+           Music is mixed to mono like the voice. Only use music you have the right to use.
 --target   minutes range to check against, e.g. 7-9; the script prints whether the result is inside it.
 
 Writes <name>.wav (48 kHz mono, master) and <name>.mp3 (192 kbps) in --out (default: <first take's folder>/../podcast).
@@ -155,10 +164,19 @@ ap.add_argument("--clean", action="store_true")
 ap.add_argument("--profile")
 ap.add_argument("--no-trim", action="store_true"); ap.add_argument("--script")
 ap.add_argument("--no-blend", action="store_true")
+ap.add_argument("--music"); ap.add_argument("--music-after", type=int, default=1)
+ap.add_argument("--music-start", type=float, default=0.0); ap.add_argument("--music-len", type=float, default=120.0)
+ap.add_argument("--music-db", type=float, default=-2.0)
+ap.add_argument("--bed"); ap.add_argument("--bed-db", type=float, default=-24.0); ap.add_argument("--bed-parts", default="")
 ap.add_argument("--target", default="7-9")
 ap.add_argument("--sort", action="store_true", help="order --seg files by file name (for drag-and-drop)")
 a = ap.parse_args(argv)
 if a.sort:
+    for s in list(a.seg):      # dropped music files are not takes
+        b = os.path.basename(s.partition("@")[0]).lower()
+        if b.startswith("music") and not a.music: a.music = s; a.seg.remove(s)
+        elif b.startswith("bed") and not a.bed: a.bed = s; a.seg.remove(s)
+    if not a.seg: sys.exit("edit_podcast: no takes given, only music")
     a.seg = sorted(a.seg, key=lambda s: os.path.basename(s.partition("@")[0]).lower())
 
 segs = []
@@ -210,7 +228,9 @@ for k, (path, st, en) in enumerate(segs, 1):
 
 gap = np.zeros(int(a.gap * FS))
 x = pieces[0]
+joins = []        # seconds: the middle of the gap after each segment but the last
 for p in pieces[1:]:
+    joins.append((len(x) + len(gap) / 2) / FS)
     x = np.concatenate([x, gap, p])
 
 profile = a.profile
@@ -252,15 +272,74 @@ if not a.no_trim:
         untrimmed = os.path.join(build, name + "_untrimmed.wav"); trimmed = os.path.join(build, name + "_trimmed.wav")
         report = os.path.join(out_dir, name + "_pauses.txt")
         env = dict(os.environ, HF_HOME=os.path.join(tts, "hf-cache"), HF_HUB_OFFLINE="1")
-        cmd = [py, os.path.join(HERE, "pause_trim.py"), master, trimmed, "--report", report] + (["--script", a.script] if a.script else [])
+        cuts_json = os.path.join(build, name + "_cuts.json")
+        cmd = [py, os.path.join(HERE, "pause_trim.py"), master, trimmed, "--report", report, "--cuts-out", cuts_json] + (["--script", a.script] if a.script else [])
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
         if r.returncode == 0 and os.path.exists(trimmed):
             os.replace(master, untrimmed); os.replace(trimmed, master); y = read_wav(master)
+            try:      # the joins move with the cuts
+                import json
+                cuts = json.load(open(cuts_json))
+                joins = [t - sum(min(c1, t) - c0 for c0, c1 in cuts if c0 < t) for t in joins]
+            except (OSError, ValueError): pass
             for line in r.stdout.splitlines():
                 if line.startswith(("PAUSES", "CHECK BY EAR", "No repeated")) or (line.startswith("  ") and ":" in line[:8]): print("TRIM " + line)
             print("TRIM details: " + report)
         else:
             print("TRIM skipped: " + ((r.stderr or r.stdout).strip()[-300:] or "pause_trim failed"))
+
+# ---- music: a piece to listen to between segments, and / or a bed under the voice
+if a.music or a.bed:
+    def load(spec, tag):
+        tmp = os.path.join(build, tag)
+        mixdown_to(spec.partition("@")[0], tmp, "WAV", "PCM", "S16")
+        m = read_wav(tmp); os.remove(tmp)
+        return m
+
+    def fit(m, db):      # loudness relative to the voice
+        return m * 10 ** ((a.lufs + db - loudness(m, FS)) / 20)
+
+    y = read_wav(master)
+    pts = [min(len(y), max(0, int(j * FS))) for j in joins]
+    parts = [y[i:j].copy() for i, j in zip([0] + pts, pts + [len(y)])]
+    write_wav(os.path.join(build, name + "_voice_only.wav"), y)
+    if a.bed:
+        b = load(a.bed, "_bed.wav")
+        f = min(int(2 * FS), len(b) // 4)
+        r = np.linspace(0, 1, f)
+        b = fit(np.concatenate([b[f:len(b) - f], b[len(b) - f:] * (1 - r) + b[:f] * r]), a.bed_db)      # loops without a seam
+        want = set(int(v) for v in a.bed_parts.split(",") if v.strip()) or set(range(1, len(parts) + 1))
+        pos = 0
+        for k, p in enumerate(parts, 1):
+            if k not in want or len(p) < FS: continue
+            seg = b[(pos + np.arange(len(p))) % len(b)].copy(); pos += len(p)
+            n = min(int(2 * FS), len(p) // 2); rr = np.linspace(0, 1, n)
+            seg[:n] *= rr; seg[len(seg) - n:] *= rr[::-1]
+            parts[k - 1] = p + seg
+        print("MUSIC bed %s  %.0f dB under the voice, under segment%s %s" % (os.path.basename(a.bed), -a.bed_db, "" if len(want) == 1 else "s",
+              ", ".join(str(k) for k in sorted(want) if k <= len(parts))))
+    out = np.concatenate(parts)
+    if a.music:
+        m = load(a.music, "_music.wav")
+        s = int(a.music_start * FS); m = m[s:s + int(a.music_len * FS)].copy()
+        if len(m) < 6 * FS:
+            print("MUSIC skipped: under 6 s of %s from %.0f s" % (os.path.basename(a.music), a.music_start))
+        else:
+            m = fit(m, a.music_db)
+            fi, fo = int(1.0 * FS), int(4.0 * FS)
+            m[:fi] *= np.linspace(0, 1, fi); m[len(m) - fo:] *= np.linspace(1, 0, fo)
+            k = min(max(a.music_after, 0), len(parts))
+            before = np.concatenate(parts[:k]) if k else np.zeros(0)
+            after = np.concatenate(parts[k:]) if k < len(parts) else np.zeros(0)
+            lead = int(0.4 * FS) if k else 0
+            over = int(2.0 * FS) if len(after) else 0       # the voice returns under the end of the fade
+            out = np.zeros(len(before) + lead + len(m) + len(after) - over)
+            out[:len(before)] = before
+            s0 = len(before) + lead; out[s0:s0 + len(m)] += m
+            s1 = s0 + len(m) - over; out[s1:s1 + len(after)] += after
+            print("MUSIC %s  %.0f s from %.0f s, at %d:%04.1f after segment %d" % (os.path.basename(a.music), len(m) / FS, a.music_start, (s0 / FS) // 60, (s0 / FS) % 60, k))
+    y = limit(out, FS)
+    write_wav(master, y)
 
 mp3 = os.path.join(out_dir, name + ".mp3")
 mixdown_to(master, mp3, "MP3", "MP3")

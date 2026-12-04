@@ -17,6 +17,16 @@ import voice_chain as vc
 ap = argparse.ArgumentParser()
 ap.add_argument("--dir", required=True); ap.add_argument("--desc", required=True)
 ap.add_argument("--room", type=float, default=3.0)
+
+
+def quiet_part(x, sr):
+    """the room noise from the silence at the start: the quieter half of it, in 0.1 s pieces. A cough, a click or a
+    chime anywhere in those seconds is left out, so it cannot be mistaken for room noise."""
+    seg = x[int(0.15 * sr):int((a.room - 0.1) * sr)]; h = int(0.1 * sr); n = len(seg) // h
+    if n < 6: return seg
+    fr = seg[:n * h].reshape(n, h); e = (fr ** 2).mean(1)
+    keep = np.sort(np.argsort(e)[:max(6, n // 2)])
+    return fr[keep].ravel()
 ap.add_argument("--pick", type=int, help="use this recording instead of the best-scoring one")
 a = ap.parse_args()
 
@@ -36,11 +46,11 @@ for item in a.desc.split("|"):
     if not os.path.exists(path): continue
     x, sr = vc.read_wav(path)
     if len(x) < sr * (a.room + 4): continue
-    room = x[int(0.4 * sr):int((a.room - 0.3) * sr)]
+    room = quiet_part(x, sr)
     body = x[int(a.room * sr):]
     m = vc.measure(body, sr, room)
     top = float(20 * np.log10(np.percentile(np.abs(body), 99.95) + 1e-9))
-    score = (min(m["snr"], 50) + float(np.clip(np.log2(m["reach"] / 8000) * 8, -8, 8)) + (3 if mode == "raw" else 0)
+    score = (min(m["snr"], 40) + float(np.clip(np.log2(m["reach"] / 8000) * 8, -8, 8)) + (3 if mode == "raw" else 0)
              - (10 if m["clipped"] > 20 else 0) - (max(0, (m["echo"] or 0.3) - 0.3) * 30) - (6 if m["silent_pauses"] else 0))
     if m["seconds"] < 4: score -= 100
     cands.append(dict(n=int(n), mic=mic, mode=mode, level=int(level), score=round(score, 1), top=round(top, 1), m=m, x=body, full=x, sr=sr))
@@ -99,8 +109,8 @@ if partners:
     pa = max(partners, key=lambda c: (c["mode"] == "raw", c["m"]["reach"], c["m"]["snr"]))
     mix, info = vb.blend(best["full"], pa["full"], sr)
     if info["ok"]:
-        mb = vc.measure(mix[int(a.room * sr):], sr, mix[int(0.4 * sr):int((a.room - 0.3) * sr)])
-        if mb["reach"] > m["reach"] and mb["snr"] > m["snr"] - 3:      # it must add top end without adding room
+        mb = vc.measure(mix[int(a.room * sr):], sr, quiet_part(mix, sr))
+        if mb["reach"] > m["reach"] and mb["snr"] > min(m["snr"], 40) - 3:      # it must add top end without adding room
             bprof = {k: vc.design(mb, **kw) for k, kw in TASTES.items()}
             for k, bp_ in bprof.items():
                 vc.write_wav(os.path.join(a.dir, "blend_%s.wav" % k), vc.master(vc.process(mix[int(a.room * sr):], sr, bp_), sr, -16), sr)

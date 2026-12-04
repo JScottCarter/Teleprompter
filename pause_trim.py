@@ -26,6 +26,7 @@ ap.add_argument("--hesitation", type=float, default=0.20)
 ap.add_argument("--lead", type=float, default=0.30); ap.add_argument("--tail", type=float, default=0.60)
 ap.add_argument("--keep-ends", action="store_true", help="leave the silence before the first and after the last word")
 ap.add_argument("--dry", action="store_true")
+ap.add_argument("--cuts-out", help="write the cuts as JSON [[start, end], ...] (edit_podcast.py uses it to place music)")
 a = ap.parse_args()
 
 x, sr = vc.read_wav(a.inp)
@@ -121,6 +122,9 @@ for t, what in flags:
     lines.append("  %d:%05.2f  %s" % (new_time(t) // 60, new_time(t) % 60, what))
 report = "\n".join(lines)
 print(report)
+if a.cuts_out:
+    import json
+    json.dump([[round(c0, 4), round(c1, 4)] for c0, c1, *_ in cuts], open(a.cuts_out, "w"))
 if a.dry:
     print("CUTS " + " ".join("%.3f %.3f" % (c0, c1) for c0, c1, *_ in cuts))
     sys.exit(0)

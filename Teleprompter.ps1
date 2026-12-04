@@ -15,7 +15,7 @@ try {
         ($loaded | Where-Object { $_.GetName().Name -eq $n } | Select-Object -First 1).Location
     }
     $refs = @($refs | Where-Object { $_ }) + 'System.Xml.dll', 'System.Core.dll'
-    Add-Type -Path @((Join-Path $here 'Teleprompter.cs'), (Join-Path $here 'Look.cs'), (Join-Path $here 'Podcast.cs')) -ReferencedAssemblies ($refs | Select-Object -Unique)
+    Add-Type -Path @((Join-Path $here 'Teleprompter.cs'), (Join-Path $here 'Look.cs'), (Join-Path $here 'Podcast.cs'), (Join-Path $here 'Review.cs')) -ReferencedAssemblies ($refs | Select-Object -Unique)
     if ($Script) { $Script = (Resolve-Path $Script).Path }
     [Prompter.App]::Run($here, $Script)
 } catch {
