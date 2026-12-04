@@ -526,11 +526,10 @@ namespace Prompter
 
         // ---------------------------------------------------------- Auto: measure the graded picture, correct, repeat
         Button autoBtn; int autoStep; string autoWait;
-        ComboBox startBox; string startStyle = "cinematic"; string autoMsg = "";
-        const int AutoFinal = 99;                      // the last render, with the starting look on
+        ComboBox startBox; string startStyle = "cinematic";
 
-        // The starting look for each lighting style of the Light check. "Exposure" is added to the balanced exposure,
-        // "Warm" moves the balanced temperature (mireds, + = warmer); every other slider is set outright, and one
+        // The starting look for each lighting style of the Light check. Exposure is not in a recipe: it is set last,
+        // by measuring the face with the look on (FaceTarget). "Warm" moves the balanced temperature (mireds, + = warmer); every other slider is set outright, and one
         // that is not named goes to its default. Background blur and focus are never touched: with blur on, a depth map
         // that lags the camera softens the face, and that made the starting look read as hazy.
         static Dictionary<string, double> Recipe(params object[] kv)
@@ -541,17 +540,23 @@ namespace Prompter
         }
         static readonly Dictionary<string, Dictionary<string, double>> StartLooks = new Dictionary<string, Dictionary<string, double>>
         {
-            { "cinematic", Recipe("Warm", 11, "Exposure", 0.15, "Contrast", 65, "Highlights", -30, "Shadows", -15, "Whites", 15, "Blacks", -45,
+            { "cinematic", Recipe("Warm", 11, "Contrast", 65, "Highlights", -30, "Shadows", -15, "Whites", 15, "Blacks", -45,
                 "Clarity", 20, "Vibrance", 40, "Shadow Hue", 205, "Shadow Saturation", 30, "Highlight Hue", 38, "Highlight Saturation", 25, "Balance", 10,
                 "Vignette", -55, "Vignette Feather", 55) },
             { "natural", Recipe("Contrast", 15, "Highlights", -15, "Shadows", 10, "Blacks", -10, "Clarity", 8, "Vibrance", 15, "Vignette", -15) },
-            { "dramatic", Recipe("Warm", 7, "Exposure", -0.1, "Contrast", 100, "Highlights", -30, "Shadows", -55, "Whites", 12, "Blacks", -70,
+            { "dramatic", Recipe("Warm", 7, "Contrast", 100, "Highlights", -30, "Shadows", -55, "Whites", 12, "Blacks", -70,
                 "Clarity", 30, "Vibrance", 30, "Shadow Hue", 210, "Shadow Saturation", 30, "Highlight Saturation", 25,
                 "Vignette", -85, "Vignette Feather", 40) },
-            { "beauty", Recipe("Warm", 11, "Exposure", 0.4, "Contrast", 8, "Highlights", -30, "Shadows", 35, "Whites", 15, "Clarity", -20, "Vibrance", 25,
+            { "beauty", Recipe("Warm", 11, "Contrast", 8, "Highlights", -30, "Shadows", 35, "Whites", 15, "Clarity", -20, "Vibrance", 25,
                 "Highlight Hue", 35, "Highlight Saturation", 18, "Sharpening", 20, "Noise Reduction", 45, "Vignette", -15) },
             { "even", Recipe("Contrast", 8, "Highlights", -10, "Shadows", 10, "Blacks", -5, "Clarity", 5, "Vibrance", 10) },
         };
+        // How bright the face should end up with the look on (middle of the skin, 0 = black, 1 = white), and the most
+        // its brightest part may reach. Measured on Scott's own office look, which he finds clear: 0.42 and 0.65.
+        static readonly Dictionary<string, double> FaceTarget = new Dictionary<string, double>
+        { { "cinematic", 0.42 }, { "natural", 0.45 }, { "dramatic", 0.38 }, { "beauty", 0.50 }, { "even", 0.45 } };
+        const double FaceTop = 0.68;
+        bool[] skin; int skinW, skinH, skinStep, skinN, autoPhase, expRound, depthWaits; bool skinByDepth;
         static readonly string[] AutoKeeps = { "Background Blur", "Focus Depth", "Focus Falloff" };
 
         string AutoText() { return "Auto: balance, then the " + LightStyle.Get(startStyle).Name + " look"; }
@@ -568,6 +573,16 @@ namespace Prompter
         {
             if (!ready) { SetStatus("Pick a take or the camera first."); return; }
             if (autoStep > 0) return;
+            // The face is found with the depth picture. Just after the camera opens it is not there yet: wait for it
+            // (up to 20 s) rather than guess the face from colour alone, which also picks up the wood behind him.
+            if (camMode && depthProc != null && DepthFileNow() == null && depthWaits < 40)
+            {
+                depthWaits++; autoBtn.IsEnabled = false; autoBtn.Content = "Finding you in the picture...";
+                var wt = new DispatcherTimer { Interval = TimeSpan.FromSeconds(0.5) };
+                wt.Tick += (s, e) => { wt.Stop(); autoBtn.IsEnabled = true; autoBtn.Content = AutoText(); if (IsLoaded) StartAuto(); };
+                wt.Start(); return;
+            }
+            depthWaits = 0;
             if (beforeBtn.IsChecked == true) beforeBtn.IsChecked = false;
             // Brightness and colour are measured on the plain picture: with a look's contrast, vignette and tints on,
             // the measurement is of the look, and correcting that is what used to wreck the picture.
@@ -575,7 +590,7 @@ namespace Prompter
             foreach (var c in LookControl.All) if (!AutoKeeps.Contains(c.Name)) sliders[c.Name].Value = c.Def;
             loading = false;
             if (!dirty) { dirty = true; saveBtn.Content = "Save look *"; }
-            autoStep = 1; autoLog = ""; autoBtn.IsEnabled = false; startBox.IsEnabled = false; autoBtn.Content = "Looking at the picture...";
+            autoStep = 1; autoPhase = 1; skin = null; skinN = 0; autoLog = ""; autoBtn.IsEnabled = false; startBox.IsEnabled = false; autoBtn.Content = "Looking at the picture...";
             autoWait = RenderNow();
         }
 
@@ -589,12 +604,12 @@ namespace Prompter
         void ApplyStart()
         {
             var look = StartLooks.ContainsKey(startStyle) ? StartLooks[startStyle] : StartLooks["cinematic"];
-            double E = sliders["Exposure"].Value, T = sliders["Temperature"].Value;
+            double T = sliders["Temperature"].Value;
             loading = true;
             foreach (var c in LookControl.All)
             {
                 double v;
-                if (c.Name == "Exposure") v = E + (look.ContainsKey("Exposure") ? look["Exposure"] : 0);
+                if (c.Name == "Exposure") continue;
                 else if (c.Name == "Temperature") v = 1e6 / Math.Max(100, 1e6 / T - (look.ContainsKey("Warm") ? look["Warm"] : 0));
                 else if (c.Name == "Tint") continue;
                 else if (AutoKeeps.Contains(c.Name)) continue;
@@ -602,21 +617,62 @@ namespace Prompter
                 sliders[c.Name].Value = Math.Max(c.Min, Math.Min(c.Max, v));
             }
             loading = false;
-            autoMsg = "Auto balanced the picture and set the " + LightStyle.Get(startStyle).Name + " look. Adjust any slider from here.  \"Before\" compares; \"Undo changes\" takes it back; \"Save look\" keeps it.";
-            autoStep = AutoFinal; autoBtn.Content = "Setting the look...";
+            autoPhase = 2; expRound = 0; autoStep++; autoBtn.Content = "Setting the look...";
             autoWait = RenderNow();
         }
 
         static double Lin(double v) { return v <= 0.04045 ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4); }
 
-        // One round: how bright are the bright parts, and how warm / green are the mid tones of the middle of the picture?
+        // The depth picture for what is on screen (white = near), or null: it says which pixels are the speaker.
+        string DepthFileNow()
+        {
+            if (camMode) return camDepth != null && camDepth != NoDepth() && File.Exists(camDepth) ? camDepth : null;
+            if (!hasDepth || take == null) return null;
+            string f = System.IO.Path.Combine(DepthDir(), ((int)Math.Round(timeSlider.Value * fps) + 1).ToString("00000") + ".png");
+            return File.Exists(f) ? f : null;
+        }
+
+        // Where the face is: skin-coloured pixels of the plain picture that belong to the speaker (near in the depth
+        // picture). Without depth, skin-coloured pixels in the middle of the picture.
+        void FindSkin(byte[] px, int w, int h, int stride)
+        {
+            byte[] dp = null; int dw = 0, dh = 0;
+            string df = DepthFileNow();
+            if (df != null)
+                try
+                {
+                    var di = new BitmapImage();
+                    using (var ms = new MemoryStream(File.ReadAllBytes(df))) { di.BeginInit(); di.CacheOption = BitmapCacheOption.OnLoad; di.StreamSource = ms; di.EndInit(); }
+                    var dg = new FormatConvertedBitmap(di, PixelFormats.Gray8, null, 0);
+                    dw = dg.PixelWidth; dh = dg.PixelHeight; dp = new byte[dw * dh]; dg.CopyPixels(dp, dw, 0);
+                }
+                catch (Exception ex) { dp = null; autoLog += "depth unreadable: " + ex.Message + " | "; }
+            skinByDepth = dp != null;
+            skinStep = Math.Max(1, w / 320); skinW = w; skinH = h; skinN = 0;
+            int cols = (w + skinStep - 1) / skinStep, rows = (h + skinStep - 1) / skinStep;
+            skin = new bool[cols * rows];
+            for (int y = 0, j = 0; y < h; y += skinStep, j++)
+                for (int x = 0, i = 0; x < w; x += skinStep, i++)
+                {
+                    if (dp != null) { if (dp[Math.Min(dh - 1, y * dh / h) * dw + Math.Min(dw - 1, x * dw / w)] < 191) continue; }
+                    else if (x < w / 4 || x > w - w / 4 || y < h / 10 || y > h * 3 / 4) continue;
+                    int k = y * stride + x * 4; int b = px[k], g = px[k + 1], r = px[k + 2];
+                    if (r > g && g > b && r > b * 1.12 && r < b * 2.4 && r > 45 && b < 250) { skin[j * cols + i] = true; skinN++; }   // by colour ratio, so a dark or bright picture finds the same face
+                }
+            autoLog += "skin " + skinN + "/" + (cols * rows) + (dp != null ? " by depth " + System.IO.Path.GetFileName(df) : " no depth (" + (camDepth ?? "null") + ")") + " | ";
+            if (skinN < cols * rows / 150) { skin = null; skinN = 0; }       // too little to be a face
+        }
+
+        // One round. Phase 1, on the plain picture: find the face, and take out a colour cast. Phase 2, with the
+        // starting look on: set Exposure so the face ends up as bright as that look wants, measured, not guessed.
         void AutoStep()
         {
-            if (autoStep == AutoFinal) { EndAuto(autoMsg); return; }
             var src = preview.Source as BitmapSource;
             if (src == null) { EndAuto("Auto could not read the picture."); return; }
             var bmp = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
             int w = bmp.PixelWidth, h = bmp.PixelHeight, stride = w * 4; var px = new byte[stride * h]; bmp.CopyPixels(px, stride, 0);
+            if (autoPhase == 2) { ExposeStep(px, w, h, stride); return; }
+            if (autoStep == 1) FindSkin(px, w, h, stride);
             var hist = new int[256]; int n = 0; double sr = 0, sg = 0, sb = 0; int nm = 0;
             int x0 = w / 5, x1 = w - w / 5, y0 = h / 8, y1 = h - h / 8, step = Math.Max(1, w / 320);
             for (int y = y0; y < y1; y += step)
@@ -630,14 +686,13 @@ namespace Prompter
             if (n == 0) { EndAuto("Auto could not read the picture."); return; }
             Func<double, double> pct = q => { int acc = 0, want = (int)(n * q); for (int k = 0; k < 256; k++) { acc += hist[k]; if (acc >= want) return k / 255.0; } return 1; };
             double p95 = pct(0.95), med = pct(0.5);
-            // Step 1 decides what is actually wrong, so a picture that already looks right is left alone:
-            // too dark or burnt out, a strong orange / blue cast, a strong green / magenta cast.
             double clip = 0; for (int k = 250; k < 256; k++) clip += hist[k]; clip /= n;
             bool colour = nm > n / 50;
             double rb = colour ? Math.Log(sr / Math.Max(1, sb)) : 0.3, gm = colour ? Math.Log(sg / Math.Sqrt(Math.Max(1, sr * sb))) : 0;
             if (autoStep == 1)
             {
-                fixE = p95 < 0.52 || med < 0.14 ? 1 : clip > 0.03 ? -1 : 0;   // only a clearly dark picture is lifted: the look sets the mood
+                // with a face found, exposure waits for phase 2; without one, only a clearly dark or burnt picture is moved
+                fixE = skin != null ? 0 : p95 < 0.52 || med < 0.14 ? 1 : clip > 0.03 ? -1 : 0;
                 fixT = colour && (rb > 0.50 || rb < -0.05);
                 fixG = colour && Math.Abs(gm) > 0.12;
                 if (fixE == 0 && !fixT && !fixG) { ApplyStart(); return; }
@@ -663,8 +718,44 @@ namespace Prompter
             sliders["Temperature"].Value = newT;
             sliders["Tint"].Value = Math.Max(-60, Math.Min(60, tint + dTint));
             loading = false;
-            if (!dirty) { dirty = true; saveBtn.Content = "Save look *"; }
-            autoStep++; autoBtn.Content = "Adjusting (" + (autoStep - 1) + ")...";
+            autoStep++; autoBtn.Content = "Balancing the colour (" + (autoStep - 1) + ")...";
+            autoWait = RenderNow();
+        }
+
+        // Phase 2: the look is on. Measure the face and move Exposure until its middle sits at the look's target,
+        // and lower if its brightest part (forehead, cheek) would go past FaceTop.
+        void ExposeStep(byte[] px, int w, int h, int stride)
+        {
+            string name = LightStyle.Get(startStyle).Name;
+            string tail = "  Adjust any slider from here.  \"Before\" compares; \"Undo changes\" takes it back; \"Save look\" keeps it.";
+            if (skin == null || w != skinW || h != skinH)
+            { EndAuto("Auto set the " + name + " look. It found no face to measure, so Exposure was left alone." + tail); return; }
+            var hist = new int[256]; int n = 0, cols = (w + skinStep - 1) / skinStep;
+            for (int y = 0, j = 0; y < h; y += skinStep, j++)
+                for (int x = 0, i = 0; x < w; x += skinStep, i++)
+                {
+                    if (!skin[j * cols + i]) continue;
+                    int k = y * stride + x * 4;
+                    hist[(int)Math.Min(255, 0.2126 * px[k + 2] + 0.7152 * px[k + 1] + 0.0722 * px[k])]++; n++;
+                }
+            Func<double, double> pct = q => { int acc = 0, want = (int)(n * q); for (int k = 0; k < 256; k++) { acc += hist[k]; if (acc >= want) return k / 255.0; } return 1; };
+            double med = pct(0.5), top = pct(0.98);
+            double target = FaceTarget.ContainsKey(startStyle) ? FaceTarget[startStyle] : 0.42;
+            double dE = Math.Log(Lin(target) / Math.Max(1e-4, Lin(med)), 2);
+            double dTop = Math.Log(Lin(FaceTop) / Math.Max(1e-4, Lin(top)), 2);
+            if (dTop < dE) dE = dTop;                       // the forehead must not burn
+            autoLog += string.Format(CultureInfo.InvariantCulture, "face med {0:0.00} top {1:0.00} dE {2:0.00} | ", med, top, dE);
+            double E = sliders["Exposure"].Value;
+            if (Math.Abs(dE) < 0.06 || expRound >= 6)
+            {
+                EndAuto("Auto set the " + name + " look and exposed for your face (Exposure " + E.ToString("+0.00;-0.00;0.00", CultureInfo.InvariantCulture) + ")." +
+                    (skinByDepth ? "" : camMode ? "  Your face was found by colour only." : "  Your face was found by colour only: \"Find depth\" first gives a surer result.") + tail);
+                return;
+            }
+            loading = true;
+            sliders["Exposure"].Value = Math.Max(-2, Math.Min(2, E + Math.Max(-1.0, Math.Min(1.0, dE)) * 0.85));
+            loading = false;
+            expRound++; autoStep++; autoBtn.Content = "Exposing for your face (" + expRound + ")...";
             autoWait = RenderNow();
         }
         string autoLog = ""; int fixE; bool fixT, fixG;
