@@ -77,7 +77,9 @@ for op, i1, i2, j1, j2 in sm.get_opcodes():
     if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
         for k in range(i2 - i1):
             times[i1 + k] = [heard[j1 + k][1], heard[j1 + k][2]]
-    elif op == "replace" and j2 > j1:          # different counts: spread the span evenly
+    elif op == "replace" and j2 > j1 and abs((i2 - i1) - (j2 - j1)) <= 2:
+        # nearly the same count (a slip, a contraction): spread the span evenly. A big mismatch is left unheard:
+        # squeezing a skipped title line into the one word heard next to it puts captions where nothing was said.
         s0, s1 = heard[j1][1], heard[j2 - 1][2]
         for k in range(i2 - i1):
             times[i1 + k] = [s0 + (s1 - s0) * k / (i2 - i1), s0 + (s1 - s0) * (k + 1) / (i2 - i1)]
@@ -90,7 +92,7 @@ while k < len(words):
     e = k
     while e < len(words) and times[e] is None:
         e += 1
-    if e - k >= 3:
+    if e - k >= 2:
         t0 = (times[k - 1][1] if k > 0 else 0.0) - 0.3
         t1 = (times[e][0] if e < len(words) else len(x) / sr) + 0.3
         t0 = max(0.0, t0)
@@ -103,14 +105,43 @@ while k < len(words):
             if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
                 for q in range(i2 - i1):
                     times[k + i1 + q] = [sh[j1 + q][1], sh[j1 + q][2]]; got += 1
+            elif op == "replace" and j2 > j1 and abs((i2 - i1) - (j2 - j1)) <= 2:      # heard differently (a slip, an old word): share the span
+                s0, s1 = sh[j1][1], sh[j2 - 1][2]
+                for q in range(i2 - i1):
+                    times[k + i1 + q] = [s0 + (s1 - s0) * q / (i2 - i1), s0 + (s1 - s0) * (q + 1) / (i2 - i1)]; got += 1
         print("re-listened %.1f-%.1f s: timed %d of %d skipped words" % (t0, t1, got, e - k))
     k = e
-# fill words Whisper missed by interpolation
-for k in range(len(words)):
-    if times[k] is None:
-        prev = next((times[j][1] for j in range(k - 1, -1, -1) if times[j]), 0.0)
-        nxt = next((times[j][0] for j in range(k + 1, len(words)) if times[j]), prev + 0.3)
-        times[k] = [prev, max(prev + 0.05, nxt)]
+# Words Whisper never heard. Either they were not said (a title line skipped, a paragraph dropped): then they must
+# not get captions. Or Whisper lost the thread: then they share the time between their neighbours evenly, which is
+# close. The sound decides: words need about 0.15 s of voice each.
+speech = lambda t0, t1: float(loud[int(max(0, t0) / 0.02):int(max(0, t1) / 0.02)].sum()) * 0.02
+unspoken = []
+k = 0
+while k < len(words):
+    if times[k] is not None:
+        k += 1; continue
+    e = k
+    while e < len(words) and times[e] is None:
+        e += 1
+    prev = next((times[j][1] for j in range(k - 1, -1, -1) if times[j]), 0.0)
+    nxt = next((times[j][0] for j in range(e, len(words)) if times[j]), len(x) / sr)
+    n = e - k
+    # Only the ends of the script (a title or sign-off he skipped) and long stretches are ever dropped. A few words in
+    # the middle that Whisper lost were almost always said: leaving them out of the captions is the worse mistake.
+    at_end = k == 0 or e == len(words)
+    if (at_end and n >= 3 and speech(prev, nxt) < 0.15 * n) or (n >= 8 and speech(prev, nxt) < 0.08 * n):
+        unspoken.append((k, e))
+    else:
+        nxt = max(nxt, prev + 0.05 * n)
+        for q in range(n):
+            times[k + q] = [prev + (nxt - prev) * q / n, prev + (nxt - prev) * (q + 1) / n]
+    k = e
+not_said = [" ".join(words[k:e]) for k, e in unspoken]
+for k, e in reversed(unspoken):
+    print("not spoken, left out of the captions: \"%s\"" % " ".join(words[k:e])[:90])
+    del words[k:e]; del times[k:e]
+if not words:
+    raise SystemExit("take_srt: none of the script was heard in this take")
 if times[0][1] - times[0][0] > 1.0:            # first word stretched back over the countdown: find where it starts
     times[0][0] = onset_after(times[0][1] - 1.0)
 if a.start or times[0][0] < 0.5:
@@ -126,7 +157,9 @@ if a.auto_trim:
 if a.words_out:
     import json
     json.dump({"start": a.start, "end": a.end,
-               "words": [{"w": wd, "t0": round(t[0], 3), "t1": round(t[1], 3)} for wd, t in zip(words, times)]},
+               "words": [{"w": wd, "t0": round(t[0], 3), "t1": round(t[1], 3)} for wd, t in zip(words, times)],
+               "heard": [[h[0], round(h[1], 3), round(h[2] if h[2] is not None else h[1], 3)] for h in heard if h[1] is not None],
+               "not_said": not_said},
               open(a.words_out, "w", encoding="utf-8"))
 
 # cues: break at sentence ends, then commas, keeping each cue to 2 lines of max-chars and <= 6 s
@@ -191,7 +224,8 @@ for n, c in enumerate(cues):
         t1 = min(t1, times[cues[n + 1][0]][0] - a.start - 0.04)
     if end_limit:
         t1 = min(t1, end_limit)
-    t1 = max(t1, t0 + 0.8)
+    nxt0 = times[cues[n + 1][0]][0] - a.start - 0.02 if n + 1 < len(cues) else t0 + 0.8
+    t1 = max(t1, min(t0 + 0.8, max(nxt0, t0 + 0.2)))        # on screen 0.8 s if there is room, never over the next cue
     out.append("%d\n%s --> %s\n%s\n" % (n + 1, ts(t0).replace(".", ","), ts(t1).replace(".", ","),
                                        two_lines(" ".join(words[i] for i in c))))
 open(a.out, "w", encoding="utf-8").write("\n".join(out))

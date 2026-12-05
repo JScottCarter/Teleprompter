@@ -35,6 +35,9 @@ ap.add_argument("--compare", action="store_true", help="stills as before | after
 ap.add_argument("--no-render", action="store_true")
 ap.add_argument("--serve", action="store_true", help="for the Teleprompter's Look window: read JSON requests on stdin, render stills")
 ap.add_argument("--depth", help="depth frames folder; default %LOCALAPPDATA%/Teleprompter/depth/<take>_depth")
+ap.add_argument("--focus", help="focus_track.py's json: the Focus Depth follows his face frame by frame (the look's own value is the fallback)")
+ap.add_argument("--gain", help="r,g,b on linear light BEFORE the look: brings a second camera to the main one (plan_edit.py's cam2 gain)")
+ap.add_argument("--only", help="seconds, a-b[,c-d]: the look is rendered only there, the rest passes through untouched (the stretches the edit uses)")
 a = ap.parse_args(argv)
 
 CONTRAST_PER100 = 0.4
@@ -67,6 +70,10 @@ def read_look(path):
     if path and os.path.exists(path):
         look = json.load(open(path, encoding="utf-8"))
     return {k: float(look.get(k, d)) for k, d, _, _ in CONTROLS}
+
+
+GAIN = [float(v) for v in a.gain.split(",")] if a.gain else None
+if GAIN and max(abs(v - 1) for v in GAIN) < 0.01: GAIN = None
 
 
 # ---------------------------------------------------------------- the Look node group
@@ -103,6 +110,11 @@ def build_look(depth=None):
         return [o for o in m.outputs if o.identifier == "Result_Color"][0]
 
     img = I("Image")
+    if GAIN:        # this camera brought to the main one before anything else, so the look sees the same face on both
+        gc = N.new("CompositorNodeCombineColor")
+        for k in range(3): gc.inputs[k].default_value = GAIN[k]
+        gc.inputs[3].default_value = 1.0
+        img = mix("MULTIPLY", img, gc.outputs[0], 1.0)
     # white balance: the slider says what colour the light was (Lightroom's sense: higher = warmer result)
     wb = N.new("CompositorNodeColorBalance")
     wb.inputs["Type"].default_value = "White Point"
@@ -178,7 +190,9 @@ def build_look(depth=None):
         if count:                                    # a take: one depth frame per video frame
             dimg.source = "SEQUENCE"
             dn_.frame_duration, dn_.frame_start, dn_.frame_offset = count, 1, 0
-        up = N.new("CompositorNodeScale"); L.new(dn_.outputs[0], up.inputs["Image"])
+        # the depth map's edge runs a few pixels inside his outline: grow the near side so hair and shoulders stay sharp
+        gr = N.new("CompositorNodeDilateErode"); L.new(dn_.outputs[0], gr.inputs["Mask"]); gr.inputs["Size"].default_value = 3
+        up = N.new("CompositorNodeScale"); L.new(gr.outputs[0], up.inputs["Image"])
         up.inputs["X"].default_value = up.inputs["Y"].default_value = rel
         # 0 at the focus depth and nearer, rising to 1 over the falloff behind it
         behind = math("SUBTRACT", math("MULTIPLY", I("Focus Depth"), 0.01), up.outputs[0])
@@ -286,6 +300,29 @@ mod.node_group = build_look(depth)
 look = read_look(a.look)
 set_look(mod, look)
 print("GRADE look %s: %s" % (os.path.basename(a.look), ", ".join("%s %g" % kv for kv in look.items())))
+
+# per frame: the focus follows his face, and the look is skipped where the edit does not use this camera
+FOCUS = json.load(open(a.focus))["focus"] if a.focus and os.path.exists(a.focus) and depth and not a.image else None
+ONLY = None
+if a.only and not a.image:
+    ONLY = [(int(float(p.split("-")[0]) * fps), int(float(p.split("-")[1]) * fps) + 2) for p in a.only.split(",") if "-" in p]
+if FOCUS or ONLY:
+    _fid = slider_ids(mod)["Focus Depth"]
+    _fal = slider_ids(mod)["Focus Falloff"]
+
+    def _per_frame(scene, *args):
+        f = scene.frame_current
+        st = scene.sequence_editor.strips["take"]; m = st.modifiers["Look"]
+        if FOCUS:
+            v = FOCUS[min(len(FOCUS) - 1, max(0, f - 1))]
+            getattr(m.properties.inputs, _fid).value = v
+            # the falloff is the look's at its own focus depth; scaled with the focus so the far wall gets the same
+            # blur on a camera that sees him further back in its depth range
+            getattr(m.properties.inputs, _fal).value = max(1.0, look["Focus Falloff"] * v / max(1.0, look["Focus Depth"]))
+        if ONLY is not None: m.enable = any(f0 <= f <= f1 for f0, f1 in ONLY)
+    bpy.app.handlers.frame_change_pre.append(_per_frame)
+    print("GRADE %s%s" % ("focus follows the face" if FOCUS else "", (", look on %d stretch(es) only" % len(ONLY)) if ONLY else ""))
+
 
 def render_still(frame, path):
     sc.frame_set(frame)

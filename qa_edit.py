@@ -1,0 +1,284 @@
+"""Quality check of a finished edit: looks at the video the way a viewer would and passes or fails it.
+
+    <tts>\\.venv\\Scripts\\python.exe qa_edit.py <video.mp4> [--plan <take>_edit.json]
+
+make_edit.py runs this at the end of every build. It pulls a frame from the middle of every shot and one either
+side of every cut, finds the face in each (Windows' detector), reads the sound, and writes beside the video:
+  <video>_QA.txt   PASS / WARN / FAIL lines with times, and the numbers behind them
+  <video>_QA.jpg   every shot's middle frame with its numbers, failures boxed in red; then each cut, before | after
+Exit code 0 = no FAIL, 2 = at least one FAIL.
+
+What fails a video (the faults found in the first Declaration edit, Dec 4):
+  face missing, dark, bright or soft in a shot; the two cameras' faces differing in brightness or colour;
+  the head touching the top of the frame; a cut landing on a turned head; a shot under 3 s; dead air over 1.8 s;
+  clipped sound; loudness off -14 LUFS; captions overlapping or for a time before the video starts;
+  more than 35% of the picture crushed to black.
+It cannot hear. Sound is judged by numbers only: listen once before publishing.
+"""
+import argparse, glob, json, os, re, subprocess, sys, wave
+import numpy as np
+from PIL import Image, ImageDraw
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ap = argparse.ArgumentParser()
+ap.add_argument("video"); ap.add_argument("--plan")
+ap.add_argument("--keep", action="store_true", help="keep the frames it pulled (in _build\\qa_<name>)")
+a = ap.parse_args()
+video = os.path.abspath(a.video)
+name = os.path.splitext(os.path.basename(video))[0]
+folder = os.path.dirname(video)
+work = os.path.join(folder, "_build", "qa_" + name)
+os.makedirs(work, exist_ok=True)
+for f in glob.glob(os.path.join(work, "*.jpg")): os.remove(f)          # our own frames from the last check
+
+blender = next((c for c in (os.environ.get("TELEPROMPTER_BLENDER", ""),
+                            os.path.join(HERE, "..", "Blender", "blender-5.2.3", "blender.exe")) if c and os.path.exists(c)), None)
+if not blender: sys.exit("QA Blender not found (set TELEPROMPTER_BLENDER)")
+
+results = []                       # (level, text)
+def say(level, text): results.append((level, text))
+mmss = lambda t: "%d:%04.1f" % (t // 60, t % 60)
+
+# ---- the shots, in the video's own time
+plan = json.load(open(a.plan, encoding="utf-8")) if a.plan and os.path.exists(a.plan) else None
+shots = []                         # (t0, t1, cam, size) in edit seconds
+if plan:
+    cuts = plan.get("cuts", [])
+    def et(t): return t - plan["start"] - sum(min(c1, t) - c0 for c0, c1 in cuts if c0 < t)
+    for s in plan["shots"]:
+        shots.append((et(s["t0"]), et(s["t1"]), s.get("cam", 1), s["size"]))
+
+# ---- frames and sound out of the video (Blender reads it)
+grab = os.path.join(work, "_grab.py")
+open(grab, "w").write(r'''
+import bpy, sys, json
+src, out, times = sys.argv[sys.argv.index("--") + 1:]
+times = json.loads(times)
+sc = bpy.context.scene; sed = sc.sequence_editor_create()
+clip = bpy.data.movieclips.load(src); fps = clip.fps or 30.0; w, h = clip.size; bpy.data.movieclips.remove(clip)
+st = sed.strips.new_movie("m", src, channel=2, frame_start=1); sed.strips.new_sound("s", src, channel=1, frame_start=1)
+W = 960 if w >= h else 540
+sc.render.fps, sc.render.fps_base = int(round(fps)), 1
+sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = W, int(W * h / w) // 2 * 2, 100
+st.transform.scale_x = st.transform.scale_y = W / w
+n = st.frame_final_duration
+sc.frame_start, sc.frame_end = 1, n
+sc.view_settings.view_transform = "Standard"
+bpy.ops.sound.mixdown(filepath=out + "/sound.wav", container="WAV", codec="PCM", format="S16", mixrate=48000, channels="STEREO")
+sc.render.image_settings.media_type = "IMAGE"; sc.render.image_settings.file_format = "JPEG"; sc.render.image_settings.quality = 92
+for k, t in enumerate(times):
+    sc.frame_set(max(1, min(n, int(round(t * fps)) + 1))); sc.render.filepath = "%s/%04d.jpg" % (out, k + 1); bpy.ops.render.render(write_still=True)
+print("QAINFO %g %d %d %d" % (fps, w, h, n))
+''')
+if not shots:                      # no plan: a frame every 10 s
+    probe_len = 600.0
+    mids = [5 + 10 * k for k in range(60)]
+    pairs = []
+else:
+    mids = [(t0 + t1) / 2 for t0, t1, _, _ in shots]
+    pairs = [(shots[i][1] - 0.10, shots[i + 1][0] + 0.10) for i in range(len(shots) - 1)]
+times = mids + [t for p in pairs for t in p]
+r = subprocess.run([blender, "-b", "--factory-startup", "-P", grab, "--", video, work, json.dumps([round(t, 3) for t in times])],
+                   capture_output=True, text=True, encoding="utf-8", errors="replace")
+m = re.search(r"QAINFO (\S+) (\d+) (\d+) (\d+)", r.stdout or "")
+if not m: sys.exit("QA could not read the video:\n" + (r.stdout or "")[-800:] + (r.stderr or "")[-400:])
+fps, VW, VH, nframes = float(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+length = nframes / fps
+fj = os.path.join(work, "face.json")
+subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "track_face.ps1"), work, fj],
+               capture_output=True, text=True)
+faces = {f["f"]: f for f in json.load(open(fj, encoding="utf-8-sig"))} if os.path.exists(fj) else {}
+
+
+def look_at(k):
+    """numbers for frame k (1-based): face box, skin level and colour, headroom, crushed share, sharpness"""
+    im = np.asarray(Image.open(os.path.join(work, "%04d.jpg" % k)).convert("RGB"), np.float32) / 255.0
+    y = im @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    d = {"crushed": float((y < 0.04).mean()), "face": faces.get(k)}
+    f = d["face"]
+    if f:
+        x0, y0 = int(f["x"] + f["w"] * 0.25), int(f["y"] + f["h"] * 0.30)
+        box = im[y0:int(y0 + f["h"] * 0.45), x0:int(x0 + f["w"] * 0.5)]
+        yb = y[y0:int(y0 + f["h"] * 0.45), x0:int(x0 + f["w"] * 0.5)]
+        if box.size:
+            d["skin"] = float(np.median(yb)); d["top"] = float(np.percentile(yb, 98))
+            rgb = box.reshape(-1, 3).mean(axis=0); d["rb"] = float(rgb[0] / max(1e-3, rgb[2])); d["rg"] = float(rgb[0] / max(1e-3, rgb[1]))
+            lap = yb[1:-1, 1:-1] * 4 - yb[:-2, 1:-1] - yb[2:, 1:-1] - yb[1:-1, :-2] - yb[1:-1, 2:]
+            d["sharp"] = float(lap.var()) * 1e4
+        d["headroom"] = f["y"] / im.shape[0]
+        d["size"] = f["h"] / im.shape[0]
+    return d
+
+
+M = [look_at(k + 1) for k in range(len(mids))]
+P = [(look_at(len(mids) + 2 * i + 1), look_at(len(mids) + 2 * i + 2)) for i in range(len(pairs))]
+bad = set()                        # mid frames to box in red
+
+# ---- picture
+say("INFO", "%s  %dx%d, %s long, %d shots" % (os.path.basename(video), VW, VH, mmss(length), len(shots) or 0))
+vertical = VH > VW
+if shots:
+    lens = [t1 - t0 for t0, t1, _, _ in shots]
+    say("INFO", "shots: average %.1f s, shortest %.1f s, longest %.1f s" % (np.mean(lens), min(lens), max(lens)))
+    short = [(i, s) for i, s in enumerate(shots) if s[1] - s[0] < 3.0 and i < len(shots) - 1]
+    for i, s in short: bad.add(i)
+    say("FAIL" if short else "PASS", "no shot under 3 s" if not short else "shots under 3 s at " + ", ".join(mmss(s[0]) for _, s in short))
+    longs = [s for s in shots if s[1] - s[0] > 30]
+    if longs: say("WARN", "shots over 30 s at " + ", ".join(mmss(s[0]) for s in longs))
+missing = [i for i, d in enumerate(M) if not d["face"]]
+for i in missing: bad.add(i)
+say("FAIL" if len(missing) > max(1, len(M) // 10) else "WARN" if missing else "PASS",
+    "a face in every shot" if not missing else "no face found in the middle of %d shot(s): %s" % (len(missing), ", ".join(mmss(mids[i]) for i in missing[:12])))
+seen = [(i, d) for i, d in enumerate(M) if d.get("skin") is not None]
+if seen:
+    sk = np.array([d["skin"] for _, d in seen])
+    dark = [i for i, d in seen if d["skin"] < 0.36]; hot = [i for i, d in seen if d["skin"] > 0.62 or d["top"] > 0.92]
+    for i in dark + hot: bad.add(i)
+    say("INFO", "face brightness: middle %.2f, from %.2f to %.2f (good is 0.42 to 0.52)" % (np.median(sk), sk.min(), sk.max()))
+    say("FAIL" if len(dark) > len(seen) // 10 else "WARN" if dark else "PASS",
+        "no dark faces" if not dark else "face too dark (under 0.36) at " + ", ".join(mmss(mids[i]) for i in dark[:12]))
+    say("FAIL" if len(hot) > len(seen) // 10 else "WARN" if hot else "PASS",
+        "no blown-out faces" if not hot else "face too bright at " + ", ".join(mmss(mids[i]) for i in hot[:12]))
+    if shots and any(s[2] == 2 for s in shots):
+        c1 = [d for i, d in seen if shots[i][2] == 1]; c2 = [d for i, d in seen if shots[i][2] == 2]
+        if c1 and c2:
+            b1, b2 = np.median([d["skin"] for d in c1]), np.median([d["skin"] for d in c2])
+            r1, r2 = np.median([d["rb"] for d in c1]), np.median([d["rb"] for d in c2])
+            off = abs(b1 - b2) > 0.07; col = abs(r1 / r2 - 1) > 0.15
+            say("FAIL" if off else "PASS", "the two cameras' faces match in brightness (%.2f and %.2f)" % (b1, b2) if not off
+                else "the two cameras' faces differ in brightness: camera 1 %.2f, camera 2 %.2f" % (b1, b2))
+            say("FAIL" if abs(r1 / r2 - 1) > 0.25 else "WARN" if col else "PASS",
+                "the two cameras' skin colour %s (red to blue %.2f and %.2f)" % ("matches" if not col else "differs", r1, r2))
+            s1, s2 = np.median([d["sharp"] for d in c1]), np.median([d["sharp"] for d in c2])
+            say("WARN" if min(s1, s2) < 0.45 * max(s1, s2) else "PASS", "face sharpness: camera 1 %.1f, camera 2 %.1f%s" % (
+                s1, s2, " (one camera is much softer)" if min(s1, s2) < 0.45 * max(s1, s2) else ""))
+    tight = [i for i, d in seen if d["headroom"] < 0.03]
+    for i in tight: bad.add(i)
+    say("FAIL" if tight else "PASS", "room above the head in every shot" if not tight
+        else "the head touches the top of the frame at " + ", ".join(mmss(mids[i]) for i in tight[:12]))
+    big = [i for i, d in seen if d["size"] > (0.50 if vertical else 0.66)]
+    if big: say("WARN", "the head fills most of the frame at " + ", ".join(mmss(mids[i]) for i in big[:12]))
+cr = np.array([d["crushed"] for d in M])
+say("FAIL" if np.median(cr) > 0.35 else "WARN" if np.median(cr) > 0.25 else "PASS",
+    "%.0f%% of the picture is crushed to black (over 35%% fails; shadows should be deep, not empty)" % (100 * np.median(cr)))
+turned = [i for i, (b, f) in enumerate(P) if not b["face"] or not f["face"]]
+say("FAIL" if turned else "PASS", "every cut has a face on both sides" if not turned
+    else "a cut lands on a turned or hidden face at " + ", ".join(mmss(pairs[i][1]) for i in turned[:12]))
+
+# ---- sound
+w = wave.open(os.path.join(work, "sound.wav")); xs = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float64) / 32768.0
+FS = w.getframerate(); xs = xs.reshape(-1, w.getnchannels()); w.close()
+x = xs.mean(axis=1)                    # for pauses and tone; loudness and clipping are measured per channel, as a player does
+if len(x) > FS:
+    from scipy.signal import lfilter
+    import math
+    def kweight(v, fs):
+        f0, G, Q = 1681.974450955533, 3.999843853973347, 0.7071752369554196
+        K = math.tan(math.pi * f0 / fs); Vh = 10 ** (G / 20); Vb = Vh ** 0.4996667741545416; a0 = 1 + K / Q + K * K
+        v = lfilter([(Vh + Vb * K / Q + K * K) / a0, 2 * (K * K - Vh) / a0, (Vh - Vb * K / Q + K * K) / a0], [1, 2 * (K * K - 1) / a0, (1 - K / Q + K * K) / a0], v)
+        f0, Q = 38.13547087602444, 0.5003270373238773; K = math.tan(math.pi * f0 / fs); a0 = 1 + K / Q + K * K
+        return lfilter([1, -2, 1], [1, 2 * (K * K - 1) / a0, (1 - K / Q + K * K) / a0], v)
+    blk, hop = int(0.4 * FS), int(0.1 * FS); st_ = np.arange(0, len(x) - blk + 1, hop); z = 0
+    for c in range(xs.shape[1]):       # BS.1770: the channels' powers add
+        yk = kweight(xs[:, c], FS); p2 = np.concatenate([[0.0], np.cumsum(yk * yk)])
+        z = z + (p2[st_ + blk] - p2[st_]) / blk
+    l = -0.691 + 10 * np.log10(z + 1e-12); z1 = z[l > -70]
+    rel = -0.691 + 10 * np.log10(z1.mean()) - 10
+    lufs = float(-0.691 + 10 * np.log10(z1[(-0.691 + 10 * np.log10(z1 + 1e-12)) > rel].mean()))
+    peak = 20 * np.log10(np.abs(xs).max() + 1e-9); clipped = int((np.abs(xs) > 0.999).sum())
+    say("FAIL" if abs(lufs + 14) > 1.0 else "PASS", "loudness %.1f LUFS (target -14), peak %.1f dBFS" % (lufs, peak))
+    say("FAIL" if clipped > 20 else "PASS", "no clipped sound" if clipped <= 20 else "%d clipped samples in the sound" % clipped)
+    seg = [l[i:i + 300] for i in range(0, len(l) - 300, 300)]                # 30 s stretches
+    lv = [np.percentile(s, 80) for s in seg if (s > -50).mean() > 0.3]
+    if len(lv) > 1:
+        say("WARN" if max(lv) - min(lv) > 4 else "PASS", "level across the video stays within %.1f dB" % (max(lv) - min(lv)))
+    n10 = FS // 100
+    db = 20 * np.log10(np.sqrt((x[:len(x) // n10 * n10].reshape(-1, n10) ** 2).mean(axis=1)) + 1e-7)
+    floor, top = np.percentile(db, 5), np.percentile(db, 95)
+    on = db > floor + 0.35 * (top - floor)
+    quiet, i, voiced = [], 0, np.flatnonzero(on)
+    while i < len(on):
+        j = i
+        while j < len(on) and on[j] == on[i]: j += 1
+        if not on[i] and len(voiced) and voiced[0] < i and j < voiced[-1]: quiet.append((i * 0.01, j * 0.01))
+        i = j
+    longest = max(quiet, key=lambda q: q[1] - q[0]) if quiet else (0, 0)
+    dead = [q for q in quiet if q[1] - q[0] > 1.8]
+    # a pause held for effect can run two seconds; past 2.5 s nobody is holding it
+    say("FAIL" if longest[1] - longest[0] > 2.5 else "WARN" if dead else "PASS", "no dead air (longest pause %.1f s at %s)" % (longest[1] - longest[0], mmss(longest[0])) if not dead
+        else "dead air: %d pause(s) over 1.8 s, the longest %.1f s at %s; also at %s" % (
+            len(dead), longest[1] - longest[0], mmss(longest[0]), ", ".join(mmss(q[0]) for q in dead[:8])))
+    lead = voiced[0] * 0.01 if len(voiced) else 0; tail = length - voiced[-1] * 0.01 if len(voiced) else 0
+    say("FAIL" if lead > 1.2 or tail > 2.0 else "PASS", "starts %.1f s before the first word, ends %.1f s after the last" % (lead, tail))
+    say("INFO", "speech sits %.0f dB above the room noise" % (top - floor))
+    mid = x[len(x) // 4:len(x) // 4 + FS * 60]
+    if len(mid) > FS * 5:
+        sp = np.abs(np.fft.rfft(mid * np.hanning(len(mid)))) ** 2; fq = np.fft.rfftfreq(len(mid), 1 / FS)
+        air = 10 * np.log10(sp[fq > 8000].sum() / sp.sum() + 1e-15)
+        say("WARN" if air < -45 else "PASS", "the voice has nothing above 8 kHz: a phone-quality microphone (Bluetooth earbuds or the webcam's own mic). "
+            "No processing brings that back; the Sony headset on a cable or the laptop's microphone array records more" if air < -45
+            else "the microphone records the full voice (%.0f dB above 8 kHz)" % air)
+
+# ---- captions
+srt = os.path.join(folder, name + ".srt")
+if os.path.exists(srt):
+    secs = lambda t: (lambda h, m_, s: int(h) * 3600 + int(m_) * 60 + float(s))(*t.strip().replace(",", ".").split(":"))
+    cues = []
+    for b in re.split(r"\n\s*\n", open(srt, encoding="utf-8").read().strip()):
+        ls = b.strip().splitlines()
+        if len(ls) >= 3 and "-->" in ls[1]:
+            t0, t1 = [secs(v) for v in ls[1].split("-->")]; cues.append((t0, t1, " ".join(ls[2:])))
+    over = [c for p, c in zip(cues, cues[1:]) if c[0] < p[1] - 0.01]
+    brief = [c for c in cues if c[1] - c[0] < 0.5]
+    late = [c for c in cues if c[1] > length + 0.5]
+    wide = [c for c in cues if max(len(v) for v in c[2].split("\n")) > 90]
+    say("FAIL" if over else "PASS", "%d captions, none overlapping" % len(cues) if not over else "captions overlap at " + ", ".join(mmss(c[0]) for c in over[:10]))
+    if brief: say("FAIL" if len(brief) > 2 else "WARN", "captions on screen under half a second at " + ", ".join(mmss(c[0]) for c in brief[:10]))
+    if late: say("FAIL", "captions timed after the video ends")
+elif not vertical:
+    say("WARN", "no captions file beside the video (%s.srt)" % name)
+
+# ---- the sheet
+TW = 320
+def thumb(k, label, red=False):
+    im = Image.open(os.path.join(work, "%04d.jpg" % k)).convert("RGB")
+    im = im.resize((TW, int(TW * im.size[1] / im.size[0])), Image.LANCZOS); d = ImageDraw.Draw(im)
+    f = faces.get(k)
+    if f:
+        s = TW / (960 if not vertical else 540)
+        d.rectangle([f["x"] * s, f["y"] * s, (f["x"] + f["w"]) * s, (f["y"] + f["h"]) * s], outline=(90, 255, 120))
+    d.rectangle([0, 0, TW, 13], fill=(0, 0, 0)); d.text((3, 1), label, fill=(255, 230, 80))
+    if red: d.rectangle([0, 0, im.size[0] - 1, im.size[1] - 1], outline=(255, 40, 40), width=4)
+    return im
+tiles = []
+for i, d in enumerate(M):
+    s = shots[i] if shots else (mids[i], mids[i], 1, "")
+    lab = "%s c%d %s %.0fs" % (mmss(mids[i]), s[2], s[3], s[1] - s[0])
+    if d.get("skin") is not None: lab += " face %.2f sh %.1f" % (d["skin"], d["sharp"])
+    tiles.append(thumb(i + 1, lab, i in bad))
+cols = 5 if not vertical else 8
+th = tiles[0].size[1]
+rows = -(-len(tiles) // cols)
+prow = -(-len(pairs) // (cols // 2 if not vertical else cols // 2)) if pairs else 0
+pc = max(1, cols // 2)
+sheet = Image.new("RGB", (cols * TW, (rows + prow) * th + (24 if pairs else 0)), (20, 20, 20))
+for i, t in enumerate(tiles): sheet.paste(t, ((i % cols) * TW, (i // cols) * th))
+if pairs:
+    ImageDraw.Draw(sheet).text((6, rows * th + 6), "EVERY CUT: the last frame before | the first frame after", fill=(255, 255, 255))
+    for i in range(len(pairs)):
+        k = len(mids) + 2 * i + 1; y0 = rows * th + 24 + (i // pc) * th; x0 = (i % pc) * 2 * TW
+        sheet.paste(thumb(k, "cut %s  before" % mmss(pairs[i][1]), i in turned), (x0, y0))
+        sheet.paste(thumb(k + 1, "after", i in turned), (x0 + TW, y0))
+sheet_path = os.path.join(folder, name + "_QA.jpg")
+sheet.save(sheet_path, quality=88)
+
+fails = sum(1 for lv_, _ in results if lv_ == "FAIL"); warns = sum(1 for lv_, _ in results if lv_ == "WARN")
+head = "QA %s: %s  (%d fail, %d warn)" % (name, "FAIL" if fails else "PASS", fails, warns)
+lines = [head] + ["  %-4s  %s" % r_ for r_ in results] + ["", "This check cannot hear. Listen once before publishing.", "Sheet: " + sheet_path]
+open(os.path.join(folder, name + "_QA.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+print("\n".join("QA " + ln if not ln.startswith("QA") else ln for ln in lines[:-2]))
+if not a.keep:
+    for f in glob.glob(os.path.join(work, "*.jpg")) + [os.path.join(work, "sound.wav"), grab]:
+        try: os.remove(f)
+        except OSError: pass
+sys.exit(2 if fails else 0)

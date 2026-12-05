@@ -220,15 +220,35 @@ JUST TALK (no script)
     <take>_16x9.mp4 + <take>_16x9.srt   YouTube (upload the .srt as subtitles)
     <take>_9x16.mp4                     Shorts, Reels, TikTok (captions burned in, above the app's buttons)
     <take>_edit.json                    the shot list (hand-editable), plus a .blend for each shape
-  What it does: finds your face every half second, times the script's words (Whisper), trims to 1 s before the
-  first word and 1 s after the last, applies the look picked in the Look window (G), then cuts
-  between wide, medium and close framings ("punch-ins") where sentences start, 5-12 s a shot, ending wide.
-  A 2-minute take takes about 10 minutes, mostly the look. Later runs reuse the face, words and graded take.
+  What it does, in order (the studio, rebuilt Dec 4 after the first Declaration edit failed):
+  1. Words. Times the script's words (Whisper). Script lines you did not read (a title you skipped) get no
+     captions. <take>_notes.txt lists every place Whisper heard something other than the script: read it for
+     stumbles, then cut one with --cut.
+  2. The cut. Pauses are found in the sound itself. A pause a full second longer than natural is dead air and is
+     tightened (sentence 0.65 s, comma 0.40 s); a pause you hold on purpose stays. Starts a third of a second before
+     your first word, ends a second after your last with a short fade. Shots run 8 to 20 seconds and change size
+     only where a sentence ends or a cut needs hiding. A camera with a 4:3 picture is already enlarged to fill the
+     frame, so it gets wide and medium only (close would be mush).
+  3. Two cameras. You turn in the silence between two lines: that silence is cut out, so the first camera ends on
+     your last word and the second starts on your first. The second camera is matched to the main one BEFORE the
+     look (brightness and colour of your face, measured where you face each camera).
+  4. The look. The background blur's focus follows the depth at your face every frame, on each camera, so leaning
+     in or sitting further back never softens your face. Only the stretches each camera is used for are graded.
+  5. Sound. Clipped peaks are rebuilt, then -14 LUFS with a -1.5 dB limiter.
+  6. The check. qa_edit.py looks at the middle of every shot and both sides of every cut, reads the sound and the
+     captions, and writes <take>_16x9_QA.txt (PASS / WARN / FAIL with times) and <take>_16x9_QA.jpg (every shot and
+     every cut, failures boxed in red). The Make the video window shows the verdict. It cannot hear: listen once.
+  Everything each step printed is kept in edit\_build\<take>_log.txt, so a failed run can be read afterwards.
+  A 12-minute two-camera take takes about 45 minutes the first time (depth for the blur is the long part and is
+  kept); a rerun with a new look about 25.
   Another look for one run: make_edit.py <take.mp4> --look evening
-  A stumble: make_edit.py <take.mp4> --cut 45.6-51.1 (take seconds; the shot changes size at the cut).
-  Change shots: edit sizes or times in <take>_edit.json, then run Edit Take.bat again.
-  Files: make_edit.py (runs it all), plan_edit.py (shot list), prep_take.py (frames + audio),
-  track_face.ps1 (Windows face detector), take_srt.py --words-out, edit_take.py --plan --shape --picture.
+  Keep an earlier edit to compare: make_edit.py <take.mp4> --out <a new folder>
+  A stumble: make_edit.py <take.mp4> --cut 45.6-51.1 (take seconds; the shot changes at the cut).
+  Leave every pause as recorded: --no-tighten. Change shots: edit <take>_edit.json, then run again.
+  Files: make_edit.py (runs it all), plan_edit.py (cut and shot list), prep_take.py (frames + audio),
+  track_face.ps1 (Windows face detector), take_srt.py (word times, captions), depth_take.py and focus_track.py
+  (blur depth and focus), grade_take.py (the look), edit_take.py (the render), qa_edit.py (the check).
+  The studio's roles (cut, colour, sound, words, quality) are written down as agents in .claudegents\.
 
 
 PODCAST (audio only)

@@ -114,6 +114,27 @@ def limit(x, fs, ceiling_db=-1.5, attack_ms=5, release_ms=120):
         env[i] = cur
     return x * np.repeat(np.asarray(env), hop)[: len(x)]
 
+def declip(x):
+    """Repair flat-topped peaks (the recording hit full scale): each run of clipped samples is redrawn as the curve
+    through the samples either side of it. Returns (sound with 3 dB of room for the rebuilt peaks, runs repaired)."""
+    peak = float(np.abs(x).max())
+    if peak < 0.985:
+        return x, 0
+    hot = np.abs(x) >= peak * 0.985
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], hot.astype(np.int8), [0]])))
+    y = x * 0.7
+    n = 0
+    for i, j in zip(edges[::2], edges[1::2]):
+        if j - i < 2 or j - i > 96 or i < 4 or j + 4 > len(x): continue        # one sample is a peak, not a clip
+        tk = np.r_[i - 4:i, j:j + 4]
+        c = np.polyfit(tk - i, y[tk], 3)
+        fit = np.polyval(c, np.arange(j - i))
+        sign = 1.0 if x[i] > 0 else -1.0
+        y[i:j] = sign * np.clip(np.maximum(np.abs(fit), np.abs(y[i:j])), 0, 1.0)
+        n += 1
+    return y, n
+
+
 argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 ap = argparse.ArgumentParser()
 ap.add_argument("--take", required=True)
@@ -158,6 +179,10 @@ os.makedirs(build, exist_ok=True)
 # ------------------------------------------------------------------ audio
 FS = 48000
 x = mixdown(take, os.path.join(build, "_take_audio.wav"), FS, mono=True)
+clipped_peak = float(np.abs(x).max())
+x, n_declip = declip(x)
+if n_declip:
+    print("EDIT sound: the recording clipped in %d places (it hit full scale); the peaks were rebuilt. Record a little quieter." % n_declip)
 # find the first and last word: 20 ms loudness 25 dB above the take's noise floor (clicks and breaths are shorter)
 win = FS // 50
 lev = 20 * np.log10(np.sqrt(np.array([np.mean(x[i:i + win] ** 2) for i in range(0, len(x) - win, win)])) + 1e-9)
@@ -199,6 +224,7 @@ nf = int(a.fade * FS)
 ramp = np.linspace(0, 1, nf)
 x[:nf] *= ramp
 tail = max(nf, int(min(a.hold, 0.6) * FS)) if a.end >= last_word else nf      # gentle fade over the closing hold
+tail = min(tail, len(x))
 x[-tail:] *= np.linspace(1, 0, tail) ** 2
 before = loudness(x, FS)
 y = limit(x * 10 ** ((a.lufs - before) / 20), FS)
@@ -242,24 +268,31 @@ bpy.data.movieclips.remove(clip)
 src = os.path.abspath(a.picture) if a.picture else take
 
 
-# framing for punch-in cuts: face height as a share of the frame height, per size and shape
-SIZES = {"16x9": {"wide": 0.20, "medium": 0.27, "close": 0.34, "max": 2.2, "eye": 0.40},
-         "9x16": {"wide": 0.14, "medium": 0.18, "close": 0.23, "max": 3.0, "eye": 0.36}}
+# Framing for punch-in cuts. The face box is the whole head (Windows' detector: hair to chin).
+#   wide:   the head at this share of the frame height, or the whole picture if he already fills more than that
+#   medium, close: this much tighter than wide (a change under about 20% reads as a glitch, not a choice)
+#   max:    the most the source is ever enlarged. A webcam is soft: every enlargement shows.
+#   eye:    where the middle of the head sits, as a share of the frame height from the top
+#   head:   the space kept above the top of the head, as a share of the frame height
+SIZES = {"16x9": {"wide": 0.30, "medium": 1.25, "close": 1.50, "max": 1.75, "eye": 0.40, "head": 0.09},
+         "9x16": {"wide": 0.20, "medium": 1.20, "close": 1.40, "max": 2.40, "eye": 0.34, "head": 0.10}}
 
 
 def framing(face, size, pic=None):
-    """(scale, centre x, centre y in take pixels) for a shot: the face at the size's height, its centre a little
-    above the middle, the window kept inside the real picture (no black bars), each size clearly tighter than wide"""
+    """(scale, centre x, centre y in take pixels) for a shot: sized from wide, the head a little above the middle
+    with room over the hair, the window kept inside the real picture (no black bars)"""
     S = SIZES[a.shape]; px0, py0, px1, py1 = pic or plan.get("picture", [0, 0, TW, TH])
     fx, fy, fh = face
     s_min = max(OW / (px1 - px0), OH / (py1 - py0))
-    raw = lambda z: OH / (fh / S[z])
-    s_w = min(S["max"], max(s_min, raw("wide")))
-    s = {"wide": s_w, "medium": max(raw("medium"), s_w * 1.15), "close": max(raw("close"), s_w * 1.35)}[size]
-    s = min(S["max"], max(s_min, s))
+    top = max(S["max"], s_min)
+    s_w = min(top, max(s_min, OH * S["wide"] / fh))
+    s = min(top, s_w * {"wide": 1.0, "medium": S["medium"], "close": S["close"]}[size])
+    s = min(s, max(s_min, OH * 0.62 / fh))              # the head never taller than 62% of the frame
     cw, ch = OW / s, OH / s
     cx = min(max(fx, px0 + cw / 2), px1 - cw / 2)
-    cy = min(max(fy - S["eye"] * ch + ch / 2, py0 + ch / 2), py1 - ch / 2)
+    cy = fy - S["eye"] * ch + ch / 2
+    cy = min(cy, fy - fh / 2 - S["head"] * ch + ch / 2)     # room above the hair, even when he sits tall or leans in
+    cy = min(max(cy, py0 + ch / 2), py1 - ch / 2)
     return s, cx, cy
 
 
@@ -329,9 +362,16 @@ if a.vignette:
     vs.frame_final_duration = total_frames
     vs.blend_type = "MULTIPLY"
     print("EDIT vignette %g, feather %g" % (amt, feather))
+if total_frames > fps * 3:
+    # the ending: the picture fades to black over the last half second, with the sound
+    fo = sed.strips.new_effect("fade_out", "COLOR", channel=6, frame_start=total_frames - int(fps * 0.5) + 1, length=int(fps * 0.5))
+    fo.color = (0, 0, 0); fo.blend_type = "ALPHA_OVER"
+    fo.blend_alpha = 0.0; fo.keyframe_insert("blend_alpha", frame=fo.frame_final_start)
+    fo.blend_alpha = 1.0; fo.keyframe_insert("blend_alpha", frame=total_frames)
 for mv in strips:
   gm = 1.15 if (mv in raw2 and a.picture) else a.gamma     # an ungraded second camera beside a graded main one: the plain lift
-  gain = tuple(C2.get("match", [1, 1, 1])) if mv in all2 else (1, 1, 1)   # the second camera's colour brought to the main one's
+  # the second camera's colour brought to the main one's: here only when it is cut as recorded (a graded one was matched before its look)
+  gain = tuple(C2.get("match", [1, 1, 1])) if mv in raw2 else (1, 1, 1)
   if abs(gm - 1.0) > 1e-3 or max(abs(v - 1) for v in gain) > 1e-3:
     mod = mv.modifiers.new("brighten", "COLOR_BALANCE")
     cb = mod.color_balance
@@ -351,9 +391,12 @@ if a.crop and not plan: print("EDIT crop %d,%d %dx%d -> x%.2f" % (cx0, cy0, cw, 
 import re
 
 
+SRT_START = plan.get("srt_start", a.start) if plan else a.start     # the take time the subtitle file counts from
+
+
 def edit_time(t):
-    """SRT time (seconds after --start) -> time in the cut, None inside a removed stretch"""
-    tt, gone = t + a.start, 0.0
+    """SRT time -> time in the cut, None inside a removed stretch"""
+    tt, gone = t + SRT_START, 0.0
     for (p0, p1), (n0, n1) in zip(keep, keep[1:]):
         if tt >= n0: gone += n0 - p1
         elif tt > p1: return None
@@ -370,13 +413,21 @@ def srt_cues(path):
         if len(lines) < 3: continue
         s0, s1 = [secs(v.strip()) for v in lines[1].split("-->")]
         t0 = edit_time(s0)
-        if t0 is None: continue
+        if t0 is None:                  # the cue starts inside a removed pause: it starts where the cut resumes
+            t0 = next((edit_time(n0 - SRT_START) for (p0, p1), (n0, n1) in zip(keep, keep[1:]) if p1 < s0 + SRT_START <= n0), None)
+        if t0 is None or t0 < -0.5: continue
+        t0 = max(0.0, t0)
         # a cue never runs past the jump cut after it (the rest of it was cut out)
-        piece_end = next((edit_time(p1 - a.start) for p0, p1 in keep if p0 - a.start - 1e-3 <= s0 <= p1 - a.start), None)
+        piece_end = next((edit_time(p1 - SRT_START) for p0, p1 in keep if p0 - SRT_START - 1e-3 <= s0 <= p1 - SRT_START), None)
         t1 = edit_time(s1)
         t1 = min(v for v in (t1, piece_end) if v is not None) if (t1, piece_end) != (None, None) else t0 + 1.0
-        cues.append((t0, t1, [l.strip() for l in lines[2:]]))
-    return cues
+        cues.append([t0, t1, [l.strip() for l in lines[2:]]])
+    total = sum(k1 - k0 for k0, k1 in keep)
+    cues = [c for c in cues if c[0] < total - 0.3]
+    for i, c in enumerate(cues):        # each cue on screen long enough to read, never over the next one or past the end
+        nxt = cues[i + 1][0] - 0.02 if i + 1 < len(cues) else total
+        c[1] = min(max(c[1], c[0] + 0.8), max(nxt, c[0] + 0.2), total)
+    return [tuple(c) for c in cues]
 
 
 if a.burn and a.srt:

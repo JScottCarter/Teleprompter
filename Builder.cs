@@ -584,11 +584,13 @@ namespace Prompter
             {
                 bool depthThenGrade = lastStep == "DEPTH" && key == "GRADE";     // both belong to the look's step
                 lastStep = key;
-                string what = key == "DEPTH" ? "measuring distance for the background blur (a minute or two)..."
-                    : key == "GRADE" ? (l.Contains("reusing") ? "your look is already on this take..." : "applying your look to the whole take (the slow part)...")
+                var est = Regex.Match(l, @"\((about \d+ min)\)");          // make_edit.py says how long the look will take
+                string what = key == "DEPTH" ? "measuring distance for the background blur (about as long as the take itself)..."
+                    : key == "GRADE" ? (l.Contains("reusing") ? "your look is already on this take..." : "applying your look (the slow part" + (est.Success ? ", " + est.Groups[1].Value : "") + ")...")
                     : key == "W" ? "cutting the wide video..." : "cutting the tall video and drawing the captions...";
                 if (depthThenGrade) SayStep(what); else Step(what);
             }
+            if (l.StartsWith("QA checking")) SayStep("checking the finished video (faces, cuts, sound, captions)...");
             if (l.StartsWith("DONE ")) finished = true;
         }
 
@@ -606,8 +608,21 @@ namespace Prompter
                 log.Text = all.Length > 4000 ? all.Substring(all.Length - 4000) : all; log.ScrollToEnd();
                 return;
             }
-            makeBtn.Content = "Make it again"; status.Foreground = Green;
-            status.Text = "Done. Your video is ready" + (w && t ? ", wide and tall." : ".") + " Watch it here, or open its folder to upload it.";
+            makeBtn.Content = "Make it again";
+            // the quality check's verdict (qa_edit.py): a video with a FAIL is shown as needing a look, not as ready
+            var fails = output.ToString().Split('\n').Select(x => x.Trim()).Where(x => x.StartsWith("QA   FAIL")).Select(x => x.Substring(9).Trim()).ToList();
+            if (fails.Count > 0)
+            {
+                status.Foreground = Gold;
+                status.Text = "Done, but the quality check found " + fails.Count + " problem" + (fails.Count == 1 ? "" : "s") + ": " + (fails[0].Length > 150 ? fails[0].Substring(0, 150) : fails[0]) +
+                    (fails.Count > 1 ? " (and more, listed below)." : ".") + " The full list is in the _QA.txt file beside the video.";
+                log.Text = string.Join("\n", fails); log.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                status.Foreground = Green;
+                status.Text = "Done. Your video is ready" + (w && t ? ", wide and tall." : ".") + " It passed the quality check. Watch it here, or open its folder to upload it.";
+            }
             wideBtn.Visibility = w ? Visibility.Visible : Visibility.Collapsed; tallBtn.Visibility = t ? Visibility.Visible : Visibility.Collapsed;
             folderBtn.Visibility = Visibility.Visible;
         }

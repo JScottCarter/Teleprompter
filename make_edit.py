@@ -29,6 +29,9 @@ ap.add_argument("--look", help="a look name or file (default: the one picked in 
 ap.add_argument("--no-grade", action="store_true", help="cut the take as recorded (no look)")
 ap.add_argument("--shapes", default="16x9,9x16")
 ap.add_argument("--redo", action="store_true", help="make the plan's steps again (face, words)")
+ap.add_argument("--out", help="the edit folder (default: <takes>\\..\\edit). A new folder keeps an earlier edit to compare with")
+ap.add_argument("--no-tighten", action="store_true", help="leave every pause as recorded")
+ap.add_argument("--no-check", action="store_true", help="skip the quality check at the end")
 a = ap.parse_args()
 if not a.look: a.look = active_look()
 elif not os.path.exists(a.look): a.look = os.path.join(HERE, "looks", a.look + ("" if a.look.endswith(".json") else ".json"))
@@ -53,69 +56,135 @@ def blend(*args):
     return cmd
 
 
-def run(cmd, show=("PLAN", "  ", "EDIT shot", "EDIT wrote", "EDIT frames", "GRADE", "DEPTH")):
-    """run a step, echo its own report lines, stop on failure"""
+LOG = None                               # <edit>\_build\<take>_log.txt: everything every step printed, so a failure can be read afterwards
+
+
+def log(text):
+    if LOG:
+        with open(LOG, "a", encoding="utf-8", errors="replace") as f: f.write(text + "\n")
+
+
+def run(cmd, show=("PLAN", "  ", "EDIT shot", "EDIT wrote", "EDIT frames", "EDIT sound", "GRADE", "DEPTH", "FOCUS", "QA"), ok_codes=(0,)):
+    """run a step, echo its own report lines, keep all of it in the log, stop on failure"""
+    log("\n---- %s  %s" % (time.strftime("%H:%M:%S"), " ".join('"%s"' % c if " " in c else c for c in cmd)))
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True,
                          encoding="utf-8", errors="replace")
     tail = []
     for line in p.stdout:
         tail = (tail + [line.rstrip()])[-25:]
+        if not any(k in line for k in ("append frame", "Append frame", "Fra:", "Saved:", " Time:", "| Rendering", "| Finished")): log(line.rstrip())
         if line.startswith(show):
             print(line.rstrip(), flush=True)
-    if p.wait() != 0:
-        sys.exit("STEP FAILED:\n" + "\n".join(tail))
+    code = p.wait()
+    if code not in ok_codes:
+        log("STEP FAILED (exit %d)" % code)
+        sys.exit("STEP FAILED (the full log is %s):\n" % LOG + "\n".join(tail))
+    return code
+
+
+def graded(picture, stamp, make):
+    """Reuse a graded picture only if it was made from the same take, look, focus and stretches (its .json says)."""
+    side = picture + ".json"
+
+    def spans(v): return [[float(x) for x in p.split("-")] for p in v.split(",") if "-" in p]
+    try:
+        old = json.load(open(side, encoding="utf-8"))
+        # the same take, look and settings, and every stretch wanted now lies inside one graded then
+        same = os.path.exists(picture) and {k: v for k, v in old.items() if k != "only"} == {k: v for k, v in stamp.items() if k != "only"} and             all(any(o0 <= n0 + 0.05 and n1 - 0.05 <= o1 for o0, o1 in spans(old.get("only", ""))) for n0, n1 in spans(stamp["only"]))
+    except (OSError, ValueError, KeyError): same = False
+    if same:
+        print("GRADE reusing", picture, flush=True); return
+    make()
+    json.dump(stamp, open(side, "w", encoding="utf-8"))
+
+
+def used(pl, cam, shift=0.0, pad=0.4):
+    """the stretches of a camera's file the edit shows, as grade_take's --only (seconds in that file)"""
+    spans = []
+    for s in pl["shots"]:
+        if (s.get("cam", 1) == 2) != (cam == 2): continue
+        t0, t1 = max(0.0, s["t0"] - shift - pad), s["t1"] - shift + pad
+        if spans and t0 <= spans[-1][1]: spans[-1][1] = t1
+        else: spans.append([t0, t1])
+    return ",".join("%.2f-%.2f" % tuple(s) for s in spans)
 
 
 look = json.load(open(a.look, encoding="utf-8")) if os.path.exists(a.look) else {}
+# depth frames live outside OneDrive (a 12-minute take is 22,000 of them); TELEPROMPTER_DEPTH moves them (tests)
+DEPTH = os.environ.get("TELEPROMPTER_DEPTH") or os.path.join(os.environ.get("LOCALAPPDATA", ""), "Teleprompter", "depth")
 for take in a.takes:
     t_start = time.time()
     take = os.path.abspath(take)
     base = os.path.splitext(os.path.basename(take))[0]
-    edit = os.path.join(os.path.dirname(os.path.dirname(take)), "edit")
-    os.makedirs(edit, exist_ok=True)
+    edit = os.path.abspath(a.out) if a.out else os.path.join(os.path.dirname(os.path.dirname(take)), "edit")
+    work = os.path.join(edit, "_build", base)
+    os.makedirs(work, exist_ok=True)
+    LOG = os.path.join(edit, "_build", base + "_log.txt")
+    log("\n\n======== %s  %s  look %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), take, a.look))
     print("\n==== %s" % base, flush=True)
 
-    cmd = [sys.executable, os.path.join(HERE, "plan_edit.py"), "--take", take]
+    cmd = [sys.executable, os.path.join(HERE, "plan_edit.py"), "--take", take, "--out", edit]
     if a.cut and len(a.takes) == 1: cmd += ["--cut", a.cut]
     if a.redo: cmd += ["--redo"]
+    if a.no_tighten: cmd += ["--no-tighten"]
     run(cmd)
     plan = os.path.join(edit, base + "_edit.json")
+    pl = json.load(open(plan, encoding="utf-8"))
+    blur = look.get("Background Blur", 0) > 0
+    minutes = lambda secs: "about %d min" % max(1, round(secs / 60.0))     # callers pass render seconds (about 14 frames a second here)
+
+    def focus_for(face_json, depth_dir, out_json):
+        """the focus follows his face (focus_track.py); None if it cannot be worked out"""
+        if not (blur and os.path.isdir(depth_dir) and os.path.exists(face_json)): return None
+        code = run([sys.executable, os.path.join(HERE, "focus_track.py"), "--face", face_json, "--depth", depth_dir, "--out", out_json], ok_codes=(0, 1))
+        return out_json if code == 0 else None
 
     picture = None
     if not a.no_grade:
-        depth = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Teleprompter", "depth", base + "_depth")
-        if look.get("Background Blur", 0) > 0 and not os.path.isdir(depth):
-            print("DEPTH finding depth for the background blur (a minute or two)...", flush=True)
-            run([sys.executable, os.path.join(HERE, "depth_take.py"), "--take", take])
+        depth = os.path.join(DEPTH, base + "_depth")
+        if blur and not os.path.isdir(depth):
+            print("DEPTH finding depth for the background blur (about as long as the take itself)...", flush=True)
+            run([sys.executable, os.path.join(HERE, "depth_take.py"), "--take", take, "--out", DEPTH])
         picture = os.path.join(edit, base + "_graded_" + lookname + ".mp4")
-        newest = max(os.path.getmtime(take), os.path.getmtime(a.look) if os.path.exists(a.look) else 0)
-        if not os.path.exists(picture) or os.path.getmtime(picture) < newest:
-            print("GRADE applying the look '%s' to the whole take (a few minutes)..." % lookname, flush=True)
-            run(blend(os.path.join(HERE, "grade_take.py"), "--", "--take", take, "--look", a.look, "--out", edit))
-            os.replace(os.path.join(edit, base + "_graded.mp4"), picture)
-        else:
-            print("GRADE reusing", picture, flush=True)
+        only = used(pl, 1)
+        stamp = {"take": [take, os.path.getmtime(take)], "look": look, "only": only, "focus": bool(blur), "v": 2}
 
-    # the second camera gets the same look, if the plan cuts to it
+        def make():
+            fj = focus_for(os.path.join(work, "face.json"), depth, os.path.join(work, "focus.json"))
+            secs = sum(float(p.split("-")[1]) - float(p.split("-")[0]) for p in only.split(","))
+            print("GRADE applying the look '%s' to the %d s of the take the edit uses (%s)..." % (lookname, secs, minutes(secs * 30 / 14)), flush=True)
+            cmd = [os.path.join(HERE, "grade_take.py"), "--", "--take", take, "--look", a.look, "--out", edit, "--only", only, "--depth", depth]
+            if fj: cmd += ["--focus", fj]
+            run(blend(*cmd))
+            os.replace(os.path.join(edit, base + "_graded.mp4"), picture)
+        graded(picture, stamp, make)
+
+    # the second camera gets the same look, if the plan cuts to it: matched to the main camera first, its own focus
     picture2 = None
-    pl = json.load(open(plan, encoding="utf-8"))
     if picture and pl.get("cam2") and any(s.get("cam") == 2 for s in pl["shots"]):
-        c2 = pl["cam2"]["file"]; b2 = os.path.join(edit, "_build", base, "cam2")
+        c2 = pl["cam2"]["file"]; b2 = os.path.join(work, "cam2")
         os.makedirs(b2, exist_ok=True)
         picture2 = os.path.join(edit, base + "_cam2_graded_" + lookname + ".mp4")
-        newest = max(os.path.getmtime(c2), os.path.getmtime(a.look) if os.path.exists(a.look) else 0)
-        if not os.path.exists(picture2) or os.path.getmtime(picture2) < newest:
-            d2 = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Teleprompter", "depth", "cam2")
-            if look.get("Background Blur", 0) > 0 and not os.path.isdir(os.path.join(d2, base + "_depth")):
+        d2 = os.path.join(DEPTH, "cam2")
+        only2 = used(pl, 2, pl["cam2"]["lag"])
+        gain = pl["cam2"].get("gain", [1, 1, 1])
+        stamp2 = {"take": [c2, os.path.getmtime(c2)], "look": look, "only": only2, "focus": bool(blur), "gain": gain, "v": 2}
+
+        def make2():
+            if blur and not os.path.isdir(os.path.join(d2, base + "_depth")):
                 print("DEPTH finding depth for the second camera's background blur...", flush=True)
                 run([sys.executable, os.path.join(HERE, "depth_take.py"), "--take", c2, "--out", d2])
-            print("GRADE applying the look '%s' to the second camera..." % lookname, flush=True)
-            run(blend(os.path.join(HERE, "grade_take.py"), "--", "--take", c2, "--look", a.look, "--out", b2,
-                      "--depth", os.path.join(d2, base + "_depth")))
+            fj = focus_for(os.path.join(b2, "face.json"), os.path.join(d2, base + "_depth"), os.path.join(b2, "focus.json"))
+            secs = sum(float(p.split("-")[1]) - float(p.split("-")[0]) for p in only2.split(","))
+            print("GRADE applying the look '%s' to the second camera's %d s (%s)..." % (lookname, secs, minutes(secs * 30 / 14)), flush=True)
+            cmd = [os.path.join(HERE, "grade_take.py"), "--", "--take", c2, "--look", a.look, "--out", b2,
+                   "--depth", os.path.join(d2, base + "_depth"), "--only", only2, "--gain", ",".join("%g" % v for v in gain)]
+            if fj: cmd += ["--focus", fj]
+            run(blend(*cmd))
             os.replace(os.path.join(b2, base + "_graded.mp4"), picture2)
-        else:
-            print("GRADE reusing", picture2, flush=True)
+        graded(picture2, stamp2, make2)
 
+    made = []
     for shape in a.shapes.split(","):
         print("EDIT %s..." % shape, flush=True)
         cmd = [os.path.join(HERE, "edit_take.py"), "--", "--take", take, "--plan", plan, "--shape", shape, "--out", edit]
@@ -124,5 +193,13 @@ for take in a.takes:
         if picture and look.get("Vignette", 0):   # the grade leaves the vignette out: it belongs on the framed shot
             cmd += ["--vignette=%g,%g" % (look["Vignette"], look.get("Vignette Feather", 50))]
         if shape == "9x16": cmd += ["--burn"]
+        # the Sound check's settings for this mic and room (EQ, compression, air), saved beside the takes
+        if os.path.exists(os.path.join(os.path.dirname(take), "voice_profile.json")): cmd += ["--clean"]
         run(blend(*cmd))
-    print("DONE %s in %.0f s" % (base, time.time() - t_start), flush=True)
+        made.append(os.path.join(edit, base + "_" + shape + ".mp4"))
+    if not a.no_check:
+        for mp4 in made:
+            print("QA checking %s..." % os.path.basename(mp4), flush=True)
+            code = run([sys.executable, os.path.join(HERE, "qa_edit.py"), mp4, "--plan", plan], ok_codes=(0, 2))
+            print("QA %s: %s (read %s)" % (os.path.basename(mp4), "PASS" if code == 0 else "FAIL", os.path.splitext(mp4)[0] + "_QA.txt"), flush=True)
+    print("DONE %s in %.0f s  (log: %s)" % (base, time.time() - t_start, LOG), flush=True)

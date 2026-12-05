@@ -544,7 +544,7 @@ namespace Prompter
                 "Clarity", 20, "Vibrance", 40, "Shadow Hue", 205, "Shadow Saturation", 30, "Highlight Hue", 38, "Highlight Saturation", 25, "Balance", 10,
                 "Vignette", -55, "Vignette Feather", 55) },
             { "natural", Recipe("Contrast", 15, "Highlights", -15, "Shadows", 10, "Blacks", -10, "Clarity", 8, "Vibrance", 15, "Vignette", -15) },
-            { "dramatic", Recipe("Warm", 7, "Contrast", 100, "Highlights", -30, "Shadows", -55, "Whites", 12, "Blacks", -70,
+            { "dramatic", Recipe("Warm", 7, "Contrast", 60, "Highlights", -30, "Shadows", -28, "Whites", 12, "Blacks", -32,
                 "Clarity", 30, "Vibrance", 30, "Shadow Hue", 210, "Shadow Saturation", 30, "Highlight Saturation", 25,
                 "Vignette", -85, "Vignette Feather", 40) },
             { "beauty", Recipe("Warm", 11, "Contrast", 8, "Highlights", -30, "Shadows", 35, "Whites", 15, "Clarity", -20, "Vibrance", 25,
