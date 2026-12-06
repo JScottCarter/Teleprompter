@@ -42,11 +42,32 @@ mmss = lambda t: "%d:%04.1f" % (t // 60, t % 60)
 # ---- the shots, in the video's own time
 plan = json.load(open(a.plan, encoding="utf-8")) if a.plan and os.path.exists(a.plan) else None
 shots = []                         # (t0, t1, cam, size) in edit seconds
+picks = []                         # per shot: the pickup it shows (index), or None
+joins = []                         # (pickup index, edit second it starts, edit second it ends)
 if plan:
     cuts = plan.get("cuts", [])
-    def et(t): return t - plan["start"] - sum(min(c1, t) - c0 for c0, c1 in cuts if c0 < t)
+    PKS = plan.get("pickups", [])
+    segs = None
+    sj = os.path.join(folder, "_build", name + "_segs.json")
+    if PKS and os.path.exists(sj): segs = json.load(open(sj))["segs"]     # edit_take.py's own account of the pieces (a pickup changes the length)
+    def et(t):
+        if not segs: return t - plan["start"] - sum(min(c1, t) - c0 for c0, c1 in cuts if c0 < t)
+        for kind, s0, s1, i_, gap, e0 in segs:
+            if kind == "take":
+                if t < s0: return e0                                  # inside a removed stretch: where the video picks up again
+                if t <= s1: return e0 + t - s0
+            elif gap[0] < t < gap[1]:
+                m = PKS[i_].get("map") or []
+                xs = [gap[0]] + [q[0] for q in m] + [gap[1]]; ys = [s0] + [q[1] for q in m] + [s1]
+                return e0 + min(max(float(np.interp(t, xs, ys)) - s0, 0.0), s1 - s0)
+        return segs[-1][5] + segs[-1][2] - segs[-1][1]
     for s in plan["shots"]:
-        shots.append((et(s["t0"]), et(s["t1"]), s.get("cam", 1), s["size"]))
+        if "pick" in s:
+            sg = next((g for g in (segs or []) if g[0] == "pick" and g[3] == s["pick"]), None)
+            if not sg: continue
+            shots.append((sg[5], sg[5] + sg[2] - sg[1], 1, s["size"])); picks.append(s["pick"]); joins.append((s["pick"], sg[5], sg[5] + sg[2] - sg[1]))
+        else:
+            shots.append((et(s["t0"]), et(s["t1"]), s.get("cam", 1), s["size"])); picks.append(None)
 
 # ---- frames and sound out of the video (Blender reads it)
 grab = os.path.join(work, "_grab.py")
@@ -156,10 +177,10 @@ vertical = VH > VW
 if shots:
     lens = [t1 - t0 for t0, t1, _, _ in shots]
     say("INFO", "shots: average %.1f s, shortest %.1f s, longest %.1f s" % (np.mean(lens), min(lens), max(lens)))
-    short = [(i, s) for i, s in enumerate(shots) if s[1] - s[0] < 3.0 and i < len(shots) - 1]
+    short = [(i, s) for i, s in enumerate(shots) if s[1] - s[0] < 3.0 and i < len(shots) - 1 and picks[i] is None]   # a pickup is as long as its words
     for i, s in short: bad.add(i)
     say("FAIL" if short else "PASS", "no shot under 3 s" if not short else "shots under 3 s at " + ", ".join(mmss(s[0]) for _, s in short))
-    brisk = [s for i, s in enumerate(shots) if 3.0 <= s[1] - s[0] < 4.0 and s[2] == 1 and i < len(shots) - 1]
+    brisk = [s for i, s in enumerate(shots) if 3.0 <= s[1] - s[0] < 4.0 and s[2] == 1 and i < len(shots) - 1 and picks[i] is None]
     if brisk: say("WARN", "main-camera shots under 4 s (choppy) at " + ", ".join(mmss(s[0]) for s in brisk))
     longs = [s for s in shots if s[1] - s[0] > 30]
     if longs: say("WARN", "shots over 30 s at " + ", ".join(mmss(s[0]) for s in longs))
@@ -211,6 +232,19 @@ if seen:
         else "the head touches the top of the frame at " + ", ".join(mmss(mids[i]) for i in tight[:12]))
     big = [i for i, d in seen if d["size"] > (0.50 if vertical else 0.66)]
     if big: say("WARN", "the head fills most of the frame at " + ", ".join(mmss(mids[i]) for i in big[:12]))
+# a pickup beside the take: another day's light and seat. Its face against the main camera's shots either side.
+for pi_, e0_, e1_ in joins:
+    i = next((k_ for k_ in range(len(shots)) if picks[k_] == pi_), None)
+    near = [M[k_] for k_ in range(max(0, i - 3), min(len(M), i + 4)) if k_ != i and picks[k_] is None and shots[k_][2] == 1 and M[k_].get("skin") is not None] if i is not None else []
+    d = M[i] if i is not None and i < len(M) else {}
+    if d.get("skin") is None or not near:
+        say("WARN", "pickup %d at %s: its face could not be compared with the take's (no face found)" % (pi_ + 1, mmss(e0_))); bad.add(i); continue
+    b0, r0, s0_ = np.median([n_["skin"] for n_ in near]), np.median([n_["rb"] for n_ in near]), np.median([n_["sharp"] for n_ in near])
+    db_, dr_, z_ = abs(d["skin"] - b0), abs(d["rb"] / r0 - 1), abs(d["size"] - np.median([n_["size"] for n_ in near]))
+    lvl = "FAIL" if db_ > 0.07 or dr_ > 0.25 else "WARN" if db_ > 0.04 or dr_ > 0.10 or d["sharp"] < 0.75 * s0_ else "PASS"
+    if lvl != "PASS": bad.add(i)
+    say(lvl, "pickup %d at %s, picture against the take around it: face brightness %.2f against %.2f, red to blue %.2f against %.2f, sharpness %.1f against %.1f" % (
+        pi_ + 1, mmss(e0_), d["skin"], b0, d["rb"], r0, d["sharp"], s0_))
 cr = np.array([d["crushed"] for d in M])
 say("FAIL" if np.median(cr) > 0.35 else "WARN" if np.median(cr) > 0.25 else "PASS",
     "%.0f%% of the picture is crushed to black (over 35%% fails; shadows should be deep, not empty)" % (100 * np.median(cr)))
@@ -261,6 +295,23 @@ if len(x) > FS:
     say("FAIL" if longest[1] - longest[0] > 2.5 else "WARN" if dead else "PASS", "no dead air (longest pause %.1f s at %s)" % (longest[1] - longest[0], mmss(longest[0])) if not dead
         else "dead air: %d pause(s) over 1.8 s, the longest %.1f s at %s; also at %s" % (
             len(dead), longest[1] - longest[0], mmss(longest[0]), ", ".join(mmss(q[0]) for q in dead[:8])))
+    for pi_, e0_, e1_ in joins:
+        # the pickup's voice and room against the 6 s of take either side: speech level, room noise, and a click at each join
+        def lv_(t0_, t1_):
+            v = db[max(0, int(t0_ * 100)):max(0, int(t1_ * 100))]
+            return (float(np.percentile(v, 85)), float(np.percentile(v, 8))) if len(v) >= 20 else (None, None)
+        (sa, na), (sb, nb), (sc_, nc) = lv_(e0_ - 6, e0_), lv_(e0_, e1_), lv_(e1_, e1_ + 6)
+        if sb is None or (sa is None and sc_ is None):
+            say("WARN", "pickup %d at %s: too short to compare its sound with the take's" % (pi_ + 1, mmss(e0_))); continue
+        out_s = np.mean([v for v in (sa, sc_) if v is not None]); out_n = np.mean([v for v in (na, nc) if v is not None])
+        step, room = sb - out_s, nb - out_n
+        clicks = []
+        for tj in (e0_, e1_):
+            k0_ = int(tj * FS); w_ = x[max(0, k0_ - FS // 100):k0_ + FS // 100]; around = x[max(0, k0_ - FS // 5):k0_ + FS // 5]
+            if len(w_) and len(around) and np.abs(np.diff(w_)).max() > 0.25 and np.abs(np.diff(w_)).max() > 6 * (np.abs(np.diff(around)).std() + 1e-6): clicks.append(tj)
+        lvl = "FAIL" if abs(step) > 4 or clicks else "WARN" if abs(step) > 2 or abs(room) > 6 else "PASS"
+        say(lvl, "pickup %d at %s to %s, sound against the take around it: speech %+.1f dB (over 2 shows), room noise %+.1f dB (over 6 shows)%s" % (
+            pi_ + 1, mmss(e0_), mmss(e1_), step, room, "; a click at " + ", ".join(mmss(t) for t in clicks) if clicks else ""))
     lead = voiced[0] * 0.01 if len(voiced) else 0; tail = length - voiced[-1] * 0.01 if len(voiced) else 0
     say("FAIL" if lead > 1.2 or tail > 2.0 else "PASS", "starts %.1f s before the first word, ends %.1f s after the last" % (lead, tail))
     say("INFO", "speech sits %.0f dB above the room noise" % (top - floor))
@@ -330,7 +381,7 @@ def thumb(k, label, red=False):
 tiles = []
 for i, d in enumerate(M):
     s = shots[i] if shots else (mids[i], mids[i], 1, "")
-    lab = "%s c%d %s %.0fs" % (mmss(mids[i]), s[2], s[3], s[1] - s[0])
+    lab = "%s %s %s %.0fs" % (mmss(mids[i]), "PICKUP" if shots and picks[i] is not None else "c%d" % s[2], s[3], s[1] - s[0])
     if d.get("skin") is not None: lab += " face %.2f sh %.1f" % (d["skin"], d["sharp"])
     tiles.append(thumb(i + 1, lab, i in bad))
 cols = 5 if not vertical else 8

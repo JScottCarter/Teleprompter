@@ -30,6 +30,8 @@ ap.add_argument("--no-grade", action="store_true", help="cut the take as recorde
 ap.add_argument("--shapes", default="16x9,9x16")
 ap.add_argument("--cam2-tweak", default="Sharpening=15,Clarity=8,Shadows=25,Blacks=-4,Contrast=40", help="look sliders changed for the second camera only (Name=value,...); '' for none")
 ap.add_argument("--cam2-lift", type=float, default=1.0, help="second camera brighter (over 1) or darker before the look, when the check says the two faces differ in brightness")
+ap.add_argument("--pickup", action="append", default=[], help="t0-t1=<file.mp4>[@p0-p1]: replace take seconds t0-t1 with the same words from another "
+                "recording (a line read again later). The words are found in it, or give its seconds after @. Repeatable; one take only")
 ap.add_argument("--redo", action="store_true", help="make the plan's steps again (face, words)")
 ap.add_argument("--out", help="the edit folder (default: <takes>\\..\\edit). A new folder keeps an earlier edit to compare with")
 ap.add_argument("--no-tighten", action="store_true", help="leave every pause as recorded")
@@ -104,7 +106,7 @@ def used(pl, cam, shift=0.0, pad=0.75):
     """the stretches of a camera's file the edit shows, as grade_take's --only (seconds in that file)"""
     spans = []
     for s in pl["shots"]:
-        if (s.get("cam", 1) == 2) != (cam == 2): continue
+        if (s.get("cam", 1) == 2) != (cam == 2) or "pick" in s: continue
         t0, t1 = max(0.0, s["t0"] - shift - pad), s["t1"] - shift + pad
         if spans and t0 <= spans[-1][1]: spans[-1][1] = t1
         else: spans.append([t0, t1])
@@ -129,6 +131,8 @@ for take in a.takes:
     if a.cut and len(a.takes) == 1: cmd += ["--cut", a.cut]
     if a.redo: cmd += ["--redo"]
     if a.no_tighten: cmd += ["--no-tighten"]
+    if len(a.takes) == 1:
+        for p_ in a.pickup: cmd += ["--pickup", p_]
     run(cmd)
     plan = os.path.join(edit, base + "_edit.json")
     pl = json.load(open(plan, encoding="utf-8"))
@@ -190,12 +194,36 @@ for take in a.takes:
             os.replace(os.path.join(b2, base + "_graded.mp4"), picture2)
         graded(picture2, stamp2, make2)
 
+    # pickups get the same look as the main camera, each from its own file (its own depth and focus)
+    pick_pics = []
+    for n_, pk in enumerate(pl.get("pickups", []) if picture else []):
+        pf = pk["file"]; pb = os.path.splitext(os.path.basename(pf))[0]; wkp = os.path.join(work, "pick_" + pb)
+        depth_p = os.path.join(DEPTH, pb + "_depth")
+        if blur and not os.path.isdir(depth_p):
+            print("DEPTH finding depth for the pickup's background blur...", flush=True)
+            run([sys.executable, os.path.join(HERE, "depth_take.py"), "--take", pf, "--out", DEPTH])
+        pic = os.path.join(edit, "%s_pickup%d_graded_%s.mp4" % (base, n_ + 1, lookname))
+        late = pk.get("picture_late", 0.0)
+        only_p = "%.2f-%.2f" % (max(0.0, pk["p0"] + late - 0.75), pk["p1"] + late + 0.75)
+        stamp_p = {"take": [pf, os.path.getmtime(pf)], "look": {k: v for k, v in look.items() if not k.startswith("Vignette")}, "only": only_p, "focus": bool(blur), "v": 4}
+
+        def make_p(pf=pf, pb=pb, wkp=wkp, depth_p=depth_p, pic=pic, only_p=only_p):
+            fj = focus_for(os.path.join(wkp, "face.json"), depth_p, os.path.join(wkp, "focus.json"))
+            print("GRADE applying the look '%s' to the pickup %s..." % (lookname, only_p), flush=True)
+            cmd = [os.path.join(HERE, "grade_take.py"), "--", "--take", pf, "--look", a.look, "--out", wkp, "--only", only_p, "--depth", depth_p + "_head" if fj else depth_p]
+            if fj: cmd += ["--focus", fj]
+            run(blend(*cmd))
+            os.replace(os.path.join(wkp, pb + "_graded.mp4"), pic)
+        graded(pic, stamp_p, make_p)
+        pick_pics.append(pic)
+
     made = []
     for shape in a.shapes.split(","):
         print("EDIT %s..." % shape, flush=True)
         cmd = [os.path.join(HERE, "edit_take.py"), "--", "--take", take, "--plan", plan, "--shape", shape, "--out", edit]
         if picture: cmd += ["--picture", picture]
         if picture2: cmd += ["--picture2", picture2]
+        for p_ in pick_pics: cmd += ["--pick-picture", p_]
         if picture and look.get("Vignette", 0):   # the grade leaves the vignette out: it belongs on the framed shot
             cmd += ["--vignette=%g,%g" % (look["Vignette"], look.get("Vignette Feather", 50))]
         if shape == "9x16": cmd += ["--burn"]
@@ -208,4 +236,18 @@ for take in a.takes:
             print("QA checking %s..." % os.path.basename(mp4), flush=True)
             code = run([sys.executable, os.path.join(HERE, "qa_edit.py"), mp4, "--plan", plan], ok_codes=(0, 2))
             print("QA %s: %s (read %s)" % (os.path.basename(mp4), "PASS" if code == 0 else "FAIL", os.path.splitext(mp4)[0] + "_QA.txt"), flush=True)
+    # The videos to watch, alone in one folder with names that say which is which. The edit folder is full of working
+    # files with long names that OneDrive's phone app cuts off in the middle (Scott, Dec 6: "extremely difficult to know
+    # which video to watch").
+    import shutil
+    watch = os.path.join(os.path.dirname(os.path.abspath(edit)), "WATCH"); os.makedirs(watch, exist_ok=True)
+    ver = os.path.basename(os.path.abspath(edit)); ver = ver[5:] if ver.startswith("edit_") else "latest"
+    for mp4 in made:
+        kind = "TALL (phone)" if mp4.endswith("_9x16.mp4") else "WIDE (YouTube)"
+        try:
+            shutil.copy2(mp4, os.path.join(watch, "%s %s - %s.mp4" % (ver, kind, base)))
+            srt_ = mp4[:-4] + ".srt"
+            if os.path.exists(srt_): shutil.copy2(srt_, os.path.join(watch, "%s %s - %s.srt" % (ver, kind, base)))
+        except OSError as e: print("WATCH copy failed: %s" % e, flush=True)
+    print("WATCH the videos to watch are in %s" % watch, flush=True)
     print("DONE %s in %.0f s  (log: %s)" % (base, time.time() - t_start, LOG), flush=True)

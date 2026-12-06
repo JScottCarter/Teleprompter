@@ -38,6 +38,8 @@ ap.add_argument("--slack", type=float, default=0.6, help="a pause this much long
 ap.add_argument("--min-piece", type=float, default=4.0, help="no cut leaves a stretch shorter than this between two cuts")
 ap.add_argument("--no-sync", action="store_true", help="do not measure or correct lip sync")
 ap.add_argument("--no-tighten", action="store_true", help="leave every pause as recorded")
+ap.add_argument("--pickup", action="append", default=[], help="t0-t1=<file.mp4>[@p0-p1]: replace take seconds t0-t1 with the same words "
+                "from another recording (found there by its words, or given as p0-p1 seconds in that file). Repeatable")
 ap.add_argument("--redo", action="store_true")
 a = ap.parse_args()
 
@@ -263,23 +265,29 @@ words = wd["words"]
 # ---- 3b. the sound itself: where the voice is and where it is silent. Word times from Whisper are good for where a
 # word starts and poor for where it ends (and wrong where Whisper lost the thread), so pauses are never taken from them.
 import wave as _wave
-_w = _wave.open(os.path.join(work, "audio16k.wav")); _x = np.frombuffer(_w.readframes(_w.getnframes()), "<i2").astype(np.float32) / 32768
-_sr = _w.getframerate(); _w.close()
-take_len = len(_x) / _sr
-_n = _sr // 100
-_l = 20 * np.log10(np.sqrt((_x[:len(_x) // _n * _n].reshape(-1, _n) ** 2).mean(axis=1)) + 1e-7)
-_floor, _top = np.percentile(_l, 5), np.percentile(_l, 95)
-_on = _l > _floor + 0.35 * (_top - _floor)
-_runs, i = [], 0
-while i < len(_on):
-    j = i
-    while j < len(_on) and _on[j] == _on[i]: j += 1
-    _runs.append([bool(_on[i]), i * 0.01, j * 0.01]); i = j
-_m = []
-for s_, t0_, t1_ in _runs:              # a 120 ms dip is a consonant, a 40 ms blip is not a word
-    if _m and (s_ == _m[-1][0] or (not s_ and t1_ - t0_ < 0.12) or (s_ and t1_ - t0_ < 0.04)): _m[-1][2] = t1_
-    else: _m.append([s_, t0_, t1_])
-pauses = [(t0_, t1_) for s_, t0_, t1_ in _m if not s_]
+
+
+def voice_pauses(wav):
+    """(the silences in a 16 kHz wav as (t0, t1), its length in seconds)"""
+    _w = _wave.open(wav); _x = np.frombuffer(_w.readframes(_w.getnframes()), "<i2").astype(np.float32) / 32768
+    _sr = _w.getframerate(); _w.close()
+    _n = _sr // 100
+    _l = 20 * np.log10(np.sqrt((_x[:len(_x) // _n * _n].reshape(-1, _n) ** 2).mean(axis=1)) + 1e-7)
+    _floor, _top = np.percentile(_l, 5), np.percentile(_l, 95)
+    _on = _l > _floor + 0.35 * (_top - _floor)
+    _runs, i = [], 0
+    while i < len(_on):
+        j = i
+        while j < len(_on) and _on[j] == _on[i]: j += 1
+        _runs.append([bool(_on[i]), i * 0.01, j * 0.01]); i = j
+    _m = []
+    for s_, t0_, t1_ in _runs:              # a 120 ms dip is a consonant, a 40 ms blip is not a word
+        if _m and (s_ == _m[-1][0] or (not s_ and t1_ - t0_ < 0.12) or (s_ and t1_ - t0_ < 0.04)): _m[-1][2] = t1_
+        else: _m.append([s_, t0_, t1_])
+    return [(t0_, t1_) for s_, t0_, t1_ in _m if not s_], len(_x) / _sr
+
+
+pauses, take_len = voice_pauses(os.path.join(work, "audio16k.wav"))
 # the first and last word, by the voice: the silence that ends at the first word and the one that starts after the last
 lead_p = [p for p in pauses if p[1] <= words[0]["t0"] + 0.3]
 tail_p = [p for p in pauses if p[0] >= words[-1]["t0"] + 0.1]
@@ -292,6 +300,93 @@ cuts = []                               # [c0, c1, why]
 for part in (a.cut.split(",") if a.cut else []):
     c0, c1 = sorted(float(v) for v in part.strip().split("-"))
     if start < c1 and c0 < end: cuts.append([max(c0, start), min(c1, end), "asked"])
+
+# ---- 3c. pickups: a stretch of the take replaced by the same words from another recording (a line read again later).
+# The stretch is cut out of the take and the pickup's stretch goes in its place, as its own shot (a change of size
+# either side, like every jump cut). The pickup is found by its words unless its seconds are given.
+pickups = []
+_norm = lambda w: re.sub(r"[^a-z0-9']", "", w.lower().replace("\u2019", "'"))
+for spec in a.pickup:
+    m_ = re.match(r"\s*([\d.]+)-([\d.]+)=(.+?)(?:@([\d.]+)-([\d.]+))?\s*$", spec)
+    if not m_: sys.exit('PLAN --pickup wants t0-t1=<file.mp4>[@p0-p1], got "%s"' % spec)
+    t0p, t1p = round(float(m_.group(1)), 2), round(float(m_.group(2)), 2)
+    pfile = os.path.abspath(m_.group(3).strip('"'))
+    if not os.path.exists(pfile): sys.exit("PLAN pickup file not found: " + pfile)
+    if not (start < t0p < t1p < end): sys.exit("PLAN pickup %.2f-%.2f is not inside the take's %.2f-%.2f" % (t0p, t1p, start, end))
+    if any(t0p < c[1] and c[0] < t1p for c in cuts):
+        sys.exit("PLAN pickup %.2f-%.2f overlaps a cut or another pickup" % (t0p, t1p))
+    pbase = os.path.splitext(os.path.basename(pfile))[0]
+    wkp = os.path.join(work, "pick_" + pbase); os.makedirs(wkp, exist_ok=True)
+    freshp = lambda p, pfile=pfile: os.path.exists(p) and os.path.getmtime(p) >= os.path.getmtime(pfile) and not a.redo
+    if not freshp(os.path.join(wkp, "prep.txt")):
+        print("PLAN reading the pickup %s..." % os.path.basename(pfile), flush=True)
+        o = run([find_blender(), "-b", "--factory-startup", "-P", os.path.join(HERE, "prep_take.py"), "--", pfile, wkp])
+        open(os.path.join(wkp, "prep.txt"), "w").write(re.search(r"PREP .*", o).group(0))
+    fpsp, wp, hp = [float(v) for v in open(os.path.join(wkp, "prep.txt")).read().split()[1:4]]
+    framesp = sorted(glob.glob(os.path.join(wkp, "frames", "*.jpg")))
+    if not freshp(os.path.join(wkp, "face.json")):
+        run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(HERE, "track_face.ps1"),
+             os.path.join(wkp, "frames"), os.path.join(wkp, "face.json")])
+    facesp = json.load(open(os.path.join(wkp, "face.json"), encoding="utf-8-sig"))
+    picturep, kp = picture_area(framesp, wp)
+    wjp = os.path.join(wkp, "words.json")
+    if not freshp(wjp):
+        print("PLAN writing down what the pickup says (Whisper)...", flush=True)
+        tr = os.path.join(wkp, "transcript.txt")
+        tts = next((c for c in (os.environ.get("TELEPROMPTER_TTS", ""), os.path.join(HERE, "tts"), os.path.join(HERE, "..", "tts"),
+                                os.path.join(HERE, "..", "Blender", "tts")) if c and os.path.exists(os.path.join(c, "hf-cache"))), None)
+        env = dict(os.environ, HF_HUB_OFFLINE="1")
+        if tts: env["HF_HOME"] = os.path.abspath(os.path.join(tts, "hf-cache"))
+        run([sys.executable, os.path.join(HERE, "take_srt.py"), "--wav", os.path.join(wkp, "audio16k.wav"), "--script", tr,
+             "--out", os.path.join(wkp, "pickup.srt"), "--words-out", wjp] + ([] if os.path.exists(tr) else ["--from-speech"]), env)
+    pw_all = json.load(open(wjp, encoding="utf-8"))["words"]
+    pausesp, lenp = voice_pauses(os.path.join(wkp, "audio16k.wav"))
+    tw = [w for w in words if t0p - 0.05 <= w["t0"] < t1p]
+    if not tw: sys.exit("PLAN pickup %.2f-%.2f: no script words are spoken in that stretch of the take" % (t0p, t1p))
+    given = (float(m_.group(4)), float(m_.group(5))) if m_.group(4) else None
+    pw = [w for w in pw_all if not given or given[0] - 0.05 <= w["t0"] < given[1]]
+    import difflib as _dl
+    blocks = [b for b in _dl.SequenceMatcher(None, [_norm(w["w"]) for w in tw], [_norm(w["w"]) for w in pw], autojunk=False).get_matching_blocks() if b.size]
+    pairs = [(tw[b.a + n], pw[b.b + n], b.b + n) for b in blocks for n in range(b.size)]
+    if given and len(pairs) < max(1, int(0.6 * len(tw) + 0.5)):
+        # the seconds were given: trusted. The captions keep the script's words, spread evenly over the pickup.
+        print('PLAN warning: pickup %.2f-%.2f: %s says "%s" there, where the take has "%s". Used as asked; check the captions' % (
+            t0p, t1p, os.path.basename(pfile), " ".join(w["w"] for w in pw[:30]), " ".join(w["w"] for w in tw)))
+        pairs = []
+    elif len(pairs) < max(1, int(0.6 * len(tw) + 0.5)):
+        sys.exit('PLAN pickup %.2f-%.2f: the words "%s" were not found in %s (it says: "%s"). Give the seconds: ...=%s@p0-p1' % (
+            t0p, t1p, " ".join(w["w"] for w in tw), os.path.basename(pfile), " ".join(w["w"] for w in pw[:40]), os.path.basename(pfile)))
+    if given: p0p, p1p = given
+    else:
+        (ta, pa, ja), (tb, pb_, jb) = pairs[0], pairs[-1]
+        # the same breath before and after the words as the take had, but never into the pickup's neighbouring words,
+        # and never inside the voice (Whisper's word ends are poor: the sound itself says where the voice stops)
+        p0p = pa["t0"] - (ta["t0"] - t0p); p1p = pb_["t1"] + max(0.0, t1p - tb["t1"])
+        v0 = max([q[1] for q in pausesp if q[1] <= pa["t0"] + 0.3] or [pa["t0"]])
+        v1 = min([q[0] for q in pausesp if q[0] >= pb_["t0"] + 0.1] or [pb_["t1"]])
+        p0p, p1p = min(p0p, v0 - 0.10), max(p1p, v1 + 0.12)
+        if ja > 0: p0p = max(p0p, min(pw[ja - 1]["t1"] + 0.05, v0 - 0.05))
+        if jb + 1 < len(pw): p1p = min(p1p, max(pw[jb + 1]["t0"] - 0.08, v1 + 0.05))
+    p0p, p1p = round(max(0.0, p0p), 2), round(min(lenp, p1p), 2)
+    if p1p - p0p < 0.3: sys.exit("PLAN pickup %.2f-%.2f: the stretch found in the pickup is too short (%.2f-%.2f)" % (t0p, t1p, p0p, p1p))
+    for t_, nm in ((t0p, "starts"), (t1p, "ends")):
+        if not any(q0 - 0.05 <= t_ <= q1 + 0.05 for q0, q1 in pauses):
+            print("PLAN warning: the pickup %s at %.2f s, where the take's voice is not silent: the join may clip a word" % (nm, t_))
+    amap = [[round(x["t0"], 3), round(y["t0"], 3)] for x, y, _ in pairs if t0p < x["t0"] < t1p and p0p < y["t0"] < p1p]
+    amap = [q for n, q in enumerate(amap) if n == 0 or (q[0] > amap[n - 1][0] and q[1] > amap[n - 1][1])]
+    inside = [f for f in facesp if p0p <= (f["f"] - 1) / fpsp <= p1p] or \
+        sorted(facesp, key=lambda f: abs((f["f"] - 1) / fpsp - (p0p + p1p) / 2))[:5]
+    if inside:
+        face_p = [round(float(np.median([(f["x"] + f["w"] / 2) * kp for f in inside]))), round(float(np.median([(f["y"] + f["h"] / 2) * kp for f in inside]))),
+                  round(float(np.median([f["h"] * kp for f in inside])))]
+    else: face_p = [round((picturep[0] + picturep[2]) / 2), round(picturep[1] + (picturep[3] - picturep[1]) * 0.42), round((picturep[3] - picturep[1]) * 0.3)]
+    if abs(fpsp - fps) > 0.01: print("PLAN warning: the pickup is %g frames a second, the take %g: its picture may drift" % (fpsp, fps))
+    pickups.append({"file": pfile, "t0": t0p, "t1": t1p, "p0": p0p, "p1": p1p, "fps": fpsp, "size": [int(wp), int(hp)], "picture": picturep,
+                    "picture_late": 0.0, "map": amap, "face": face_p, "words": "%d of %d" % (len(pairs), len(tw)),
+                    "_work": wkp, "_faces": facesp, "_k": kp, "_pw": pw_all, "_fresh": freshp})
+    cuts.append([t0p, t1p, "pickup"])
+    print('PLAN pickup: take %.2f-%.2f (%.2f s, "%s") <- %s %.2f-%.2f (%.2f s, %d of %d words matched)' % (
+        t0p, t1p, t1p - t0p, " ".join(w["w"] for w in tw)[:60], os.path.basename(pfile), p0p, p1p, p1p - p0p, len(pairs), len(tw)))
 
 
 def word_before(t):
@@ -401,6 +496,10 @@ for t0, t1, why, cam in pieces:
         shots.append({"t0": round(cur, 2), "t1": pick[0], "why": why if first else kind, "cam": cam})
         cur, kind, first = pick[0], pick[1], False
 
+for n_, pk in enumerate(pickups):          # the pickup is its own shot, in the place of the stretch it replaces
+    shots.append({"t0": pk["t0"], "t1": pk["t1"], "why": "pickup", "cam": 1, "pick": n_})
+shots.sort(key=lambda s: s["t0"])
+
 # sizes. The source decides how far in it can go: a picture that already has to be enlarged to fill the frame
 # (4:3 inside 16:9) gets wide and medium only; a sharp full-frame source may go close as well.
 fill = max(1920 / max(1, picture[2] - picture[0]), 1080 / max(1, picture[3] - picture[1]))
@@ -428,6 +527,8 @@ for s in shots:
             s["face"] = [round(float(cx)), round(float(cy)), round(float(h))]
         else:   # turned too far for the face finder: the middle of that camera's picture
             p = cam2["picture"]; s["face"] = [round((p[0] + p[2]) / 2), round(p[1] + (p[3] - p[1]) * 0.42), round((p[3] - p[1]) * 0.3)]
+    elif "pick" in s:
+        del s["cam"]; s["face"] = pickups[s["pick"]]["face"]
     else:
         del s["cam"]
         # each shot's face: the median box over the shot (locked-off framing), in take pixels
@@ -439,13 +540,13 @@ for s in shots:
 
 # ---- 6. lip sync. A webcam's picture can sit half a second behind the sound and nothing in the file says so (the
 # SlimFit's did on Dec 4; the laptop camera's did not). Measured from the lips on words that start with P, B or M.
-def lip_sync(video, wk, fcs, f_fps, kk, shift, is_fresh):
+def lip_sync(video, wk, fcs, f_fps, kk, shift, is_fresh, ws=None):
     """seconds this file's picture is late against its sound (0 when it cannot be told), and how it was found"""
     res = os.path.join(wk, "sync.json")
     if not is_fresh(res):
         ft = np.array([(f["f"] - 1) / f_fps for f in fcs]) if fcs else np.array([])
         ev = []
-        for x in words:
+        for x in (words if ws is None else ws):
             if x["w"][:1].lower() not in "pbm" or not len(ft): continue
             t = x["t0"] - shift; i = int(np.argmin(np.abs(ft - t)))
             if abs(ft[i] - t) > 1.0: continue
@@ -493,23 +594,32 @@ if not a.no_sync:
         elif cam2.get("picture_late") == late2 and "sync_note_done" in dir(): pass
         else: sync_note.append("second camera: the picture was %+.0f ms %s the sound (%d words): corrected" % (late2 * 1000, "behind" if late2 > 0 else "ahead of", r2["words"]))
         cam2["picture_late"] = late2 or 0.0
+    for n_, pk in enumerate(pickups):
+        # the pickup's own lips against its own sound; too few words to tell (a short file): the take's figure, same camera
+        latep, rp = lip_sync(pk["file"], pk["_work"], pk["_faces"], pk["fps"], pk["_k"], 0.0, pk["_fresh"], pk["_pw"])
+        pk["picture_late"] = picture_late if latep is None else latep
+        sync_note.append("pickup %d: " % (n_ + 1) + ("lip sync could not be measured in it (%d words): the main camera's %+.0f ms used" % (rp["words"], picture_late * 1000)
+                         if latep is None else "the picture was %+.0f ms %s the sound (%d words): corrected" % (latep * 1000, "behind" if latep > 0 else "ahead of", rp["words"])))
     if "sync_note_done" not in dir():
         for s_ in sync_note: print("PLAN " + s_, flush=True)
+    elif pickups: print("PLAN " + sync_note[-1], flush=True)
 else: picture_late = 0.0
 
 plan = {"take": take, "fps": fps, "size": [int(take_w), int(take_h)], "picture": picture, "picture_late": picture_late, "sync": sync_note,
         "start": round(start, 2), "end": round(end, 2), "voice": [round(voice0, 2), round(voice1, 2)],
         "cuts": [[c[0], c[1]] for c in cuts], "cut_why": [c[2] for c in cuts], "srt": srt, "srt_start": wd["start"], "shots": shots}
 if cam2: plan["cam2"] = cam2
+if pickups: plan["pickups"] = [{k_: v for k_, v in pk.items() if not k_.startswith("_")} for pk in pickups]
 plan_path = os.path.join(out, base + "_edit.json")
 with open(plan_path, "w", encoding="utf-8") as f:
     f.write("{\n" + ",\n".join(' "%s": %s' % (k_, json.dumps(v)) for k_, v in plan.items() if k_ != "shots"))
     f.write(',\n "shots": [\n' + ",\n".join("  " + json.dumps(s) for s in shots) + "\n ]\n}\n")
 removed = sum(c[1] - c[0] for c in cuts)
-print("PLAN %d shots, %.1f s (%.2f to %.2f%s)" % (len(shots), end - start - removed, start, end,
+added = sum(pk["p1"] - pk["p0"] for pk in pickups)
+print("PLAN %d shots, %.1f s (%.2f to %.2f%s)" % (len(shots), end - start - removed + added, start, end,
       ", minus %.1f s cut in %d places" % (removed, len(cuts)) if cuts else ""))
 for s in shots:
-    print("  %6.2f-%6.2f  %5.1f s  %-6s  (%s)%s" % (s["t0"], s["t1"], s["t1"] - s["t0"], s["size"], s["why"], "  CAMERA 2" if s.get("cam") == 2 else ""))
+    print("  %6.2f-%6.2f  %5.1f s  %-6s  (%s)%s" % (s["t0"], s["t1"], s["t1"] - s["t0"], s["size"], s["why"], "  CAMERA 2" if s.get("cam") == 2 else "  PICKUP" if "pick" in s else ""))
 if cam2:
     print("PLAN second camera: %d stretch(es) from %s" % (len(cam2_spans), cam2["spans_from"]) if cam2_spans
           else "PLAN second camera recorded, but no stretch uses it (mark lines with {camera 2}, or lean toward it)")

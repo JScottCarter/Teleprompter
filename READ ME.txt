@@ -251,6 +251,13 @@ JUST TALK (no script)
   Another look for one run: make_edit.py <take.mp4> --look evening
   Keep an earlier edit to compare: make_edit.py <take.mp4> --out <a new folder>
   A stumble: make_edit.py <take.mp4> --cut 45.6-51.1 (take seconds; the shot changes at the cut).
+  A line read again later (a pickup): record just that line, then
+    make_edit.py <take.mp4> --pickup "312.45-317.40=<pickup.mp4>"
+  The take's seconds 312.45-317.40 are replaced by the same words from the pickup file. The words are found in it by
+  what it says (Whisper); to choose the stretch yourself add @seconds: "...=<pickup.mp4>@3.2-8.1". Put both ends in a
+  pause. The pickup gets the same look, its own lip sync, its level matched to the take around it, and is its own
+  shot (the size changes either side, like any cut). The check compares its face and sound with the take's.
+  The video to watch is copied to <project>\WATCH with a plain name (v7 WIDE (YouTube) - ..., v7 TALL (phone) - ...).
   Leave every pause as recorded: --no-tighten. Change shots: edit <take>_edit.json, then run again.
   Files: make_edit.py (runs it all), plan_edit.py (cut and shot list), prep_take.py (frames + audio),
   track_face.ps1 (Windows face detector), take_srt.py (word times, captions), lip_sync.py and cam_sync.py (picture

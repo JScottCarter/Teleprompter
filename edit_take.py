@@ -151,6 +151,7 @@ ap.add_argument("--shape", default="16x9", choices=["16x9", "9x16"])
 ap.add_argument("--vignette", help="amount,feather like the Look sliders (-50,50): darkens the corners of the final frame")
 ap.add_argument("--picture", help="the picture to cut (e.g. the graded take); the sound still comes from --take")
 ap.add_argument("--picture2", help="the second camera's picture (e.g. graded); default: the plan's cam2 file as recorded")
+ap.add_argument("--pick-picture", action="append", default=[], help="the plan's pickups' pictures, in order (e.g. graded); default: each pickup's file as recorded")
 ap.add_argument("--fade", type=float, default=0.08, help="audio fade at each cut, seconds")
 ap.add_argument("--cut", help="stretches to remove, in take seconds: 45.6-51.1[,70.2-71.0] (jump cuts, short audio fades)")
 ap.add_argument("--crop", help="x,y,w in take pixels: the 16:9 window to keep (height = w*9/16), enlarged to full frame")
@@ -214,7 +215,43 @@ for part in (a.cut.split(",") if a.cut else []):
     t = max(t, c1)
 if t < a.end: keep.append((t, a.end))
 if len(keep) > 1: print("EDIT keeping " + ", ".join("%.2f-%.2f" % k for k in keep))
-pieces = [x[int(round(k0 * FS)):int(round(k1 * FS))].copy() for k0, k1 in keep]
+# Pickups: a stretch of another recording in the place of a stretch cut from the take (plan "pickups").
+# segs is the video in order: ("take", k0, k1, None, None) pieces and ("pick", p0, p1, index, (gap start, gap end)).
+PK = plan.get("pickups", []) if plan else []
+segs, placed = [], set()
+for n_, (k0, k1) in enumerate(keep):
+    segs.append(("take", k0, k1, None, None))
+    for i_, pk in enumerate(PK):
+        if i_ not in placed and n_ + 1 < len(keep) and k1 <= snap(pk["t0"]) + 1e-3 and keep[n_ + 1][0] >= snap(pk["t1"]) - 1e-3:
+            segs.append(("pick", snap(pk["p0"]), snap(pk["p1"]), i_, (k1, keep[n_ + 1][0]))); placed.add(i_)
+for i_ in range(len(PK)):
+    if i_ not in placed: print("EDIT warning: pickup %d (take %.2f-%.2f) has no cut to sit in and was left out" % (i_ + 1, PK[i_]["t0"], PK[i_]["t1"]))
+
+
+def speech_db(v):
+    """how loud the speech in a stretch is: the level its louder 50 ms blocks reach"""
+    n = FS // 20
+    if len(v) < 4 * n: return None
+    return float(np.percentile(20 * np.log10(np.sqrt((v[:len(v) // n * n].reshape(-1, n) ** 2).mean(axis=1)) + 1e-7), 80))
+
+
+pieces, PICK_NOTE = [], []
+for kind, s0, s1, i_, gap in segs:
+    if kind == "take":
+        pieces.append(x[int(round(s0 * FS)):int(round(s1 * FS))].copy()); continue
+    xp = mixdown(PK[i_]["file"], os.path.join(build, "_pick_audio.wav"), FS, mono=True)
+    os.remove(os.path.join(build, "_pick_audio.wav"))
+    xp, _ = declip(xp)
+    pc = xp[int(round(s0 * FS)):int(round(s1 * FS))].copy()
+    want = int(round((s1 - s0) * FS))
+    if len(pc) < want: pc = np.concatenate([pc, np.zeros(want - len(pc))])
+    # the pickup as loud as the take's speech either side of it (another day, another distance from the mic)
+    near = np.concatenate([x[max(0, int((gap[0] - 8) * FS)):int(gap[0] * FS)], x[int(gap[1] * FS):int((gap[1] + 8) * FS)]])
+    la, lb = speech_db(near), speech_db(pc)
+    g = min(12.0, max(-12.0, la - lb)) if la is not None and lb is not None else 0.0
+    pieces.append(pc * 10 ** (g / 20))
+    PICK_NOTE.append("pickup %d: %.2f s from %s, level %+.1f dB to match the take" % (i_ + 1, s1 - s0, os.path.basename(PK[i_]["file"]), g))
+    print("EDIT sound " + PICK_NOTE[-1])
 jf = int(0.012 * FS)                                  # 12 ms fade either side of each jump cut: no click
 for i in range(len(pieces)):
     if i > 0: pieces[i][:jf] *= np.linspace(0, 1, jf)
@@ -300,14 +337,18 @@ def framing(face, size, pic=None):
 
 # the pieces of picture: each kept piece, split again wherever a shot changes
 parts = []
-for k0, k1 in keep:
+for kind, k0, k1, i_, gap in segs:
+    if kind == "pick":
+        sh = next((s_ for s_ in plan["shots"] if s_.get("pick") == i_), None) or {"face": PK[i_]["face"], "size": "wide"}
+        parts.append((k0, k1, sh, i_)); continue
     if not plan:
-        parts.append((k0, k1, None)); continue
+        parts.append((k0, k1, None, None)); continue
     n0 = len(parts)
     for sh in plan["shots"]:
+        if "pick" in sh: continue
         p0, p1 = max(k0, snap(sh["t0"])), min(k1, snap(sh["t1"]))
-        if p1 - p0 > 0.5 / fps: parts.append((p0, p1, sh))
-    if sum(p1 - p0 for p0, p1, sh in parts[n0:]) < (k1 - k0) - 1.5 / fps:
+        if p1 - p0 > 0.5 / fps: parts.append((p0, p1, sh, None))
+    if sum(p1 - p0 for p0, p1, sh, _ in parts[n0:]) < (k1 - k0) - 1.5 / fps:
         print("EDIT warning: shots do not cover %.2f-%.2f (check the plan)" % (k0, k1))
 sed = sc.sequence_editor_create()
 strips, cursor = [], 1
@@ -316,8 +357,25 @@ src2 = (os.path.abspath(a.picture2) if a.picture2 else C2["file"]) if C2 else No
 if C2 and int(round(C2["fps"])) != fps:
     print("EDIT warning: the second camera recorded %g frames a second, the main one %d: its shots may drift" % (C2["fps"], fps))
 raw2, all2 = [], []                                    # second-camera strips: cut as recorded (no look applied), and all of them
-for k0, k1, sh in parts:                               # one strip per piece, butted together (jump cuts, punch-ins)
+for k0, k1, sh, pi in parts:                           # one strip per piece, butted together (jump cuts, punch-ins)
     f0, f1 = int(round(k0 * fps)), int(round(k1 * fps))
+    if pi is not None:
+        # a pickup: the same moment of its own file, its picture as late against its sound as the plan measured
+        pk = PK[pi]
+        srcp = os.path.abspath(a.pick_picture[pi]) if pi < len(a.pick_picture) and os.path.exists(a.pick_picture[pi]) else pk["file"]
+        g0 = max(0, int(round((k0 + pk.get("picture_late", 0.0)) * fps))); g1 = g0 + (f1 - f0)
+        st = sed.strips.new_movie("pick_%02d" % len(strips), srcp, channel=2, frame_start=cursor - g0)
+        st.frame_offset_start = g0
+        st.frame_offset_end = max(0, st.frame_duration - g1)
+        Wp, Hp = pk["size"]
+        s_, cx, cy = framing(sh["face"], sh["size"], pk["picture"])
+        st.transform.scale_x = st.transform.scale_y = s_
+        st.transform.offset_x = -(cx - Wp / 2) * s_
+        st.transform.offset_y = (cy - Hp / 2) * s_
+        if srcp == pk["file"]: raw2.append(st)             # as recorded beside a graded take: the plain lift, like an ungraded second camera
+        print("EDIT shot %6.2f-%6.2f %-6s x%.2f  pickup %d" % (k0, k1, sh["size"], s_, pi + 1))
+        strips.append(st); cursor += f1 - f0
+        continue
     two = bool(sh and sh.get("cam") == 2 and C2 and os.path.exists(src2))
     if two:
         # the same moment in the second file: it started C2["lag"] seconds after the main one
@@ -375,7 +433,7 @@ if total_frames > fps * 3:
 for mv in strips:
   gm = 1.15 if (mv in raw2 and a.picture) else a.gamma     # an ungraded second camera beside a graded main one: the plain lift
   # the second camera's colour brought to the main one's: here only when it is cut as recorded (a graded one was matched before its look)
-  gain = tuple(C2.get("match", [1, 1, 1])) if mv in raw2 else (1, 1, 1)
+  gain = tuple(C2.get("match", [1, 1, 1])) if (mv in raw2 and C2 and mv.name.startswith("cam2")) else (1, 1, 1)
   if abs(gm - 1.0) > 1e-3 or max(abs(v - 1) for v in gain) > 1e-3:
     mod = mv.modifiers.new("brighten", "COLOR_BALANCE")
     cb = mod.color_balance
@@ -398,13 +456,28 @@ import re
 SRT_START = plan.get("srt_start", a.start) if plan else a.start     # the take time the subtitle file counts from
 
 
+SEG_E, _e = [], 0.0                                   # each piece with the edit time it starts at
+for kind, s0, s1, i_, gap in segs:
+    SEG_E.append((kind, s0, s1, i_, gap, _e)); _e += s1 - s0
+TOTAL = _e
+json.dump({"start": a.start, "total": TOTAL, "segs": [[k_, s0, s1, i_, list(g_) if g_ else None, e0] for k_, s0, s1, i_, g_, e0 in SEG_E], "notes": PICK_NOTE},
+          open(os.path.join(build, name + "_segs.json"), "w"))
+
+
 def edit_time(t):
-    """SRT time -> time in the cut, None inside a removed stretch"""
-    tt, gone = t + SRT_START, 0.0
-    for (p0, p1), (n0, n1) in zip(keep, keep[1:]):
-        if tt >= n0: gone += n0 - p1
-        elif tt > p1: return None
-    return tt - a.start - gone
+    """SRT time -> time in the cut, None inside a removed stretch. Words inside a replaced stretch land on the same
+    words in the pickup (the plan's map: take second -> pickup second, word by word)."""
+    tt = t + SRT_START
+    if tt < SEG_E[0][1]: return tt - SEG_E[0][1]
+    for kind, s0, s1, i_, gap, e0 in SEG_E:
+        if kind == "take":
+            if s0 <= tt <= s1: return e0 + tt - s0
+        elif gap[0] < tt < gap[1]:
+            m = PK[i_].get("map") or []
+            xs = [gap[0]] + [q[0] for q in m] + [gap[1]]; ys = [s0] + [q[1] for q in m] + [s1]
+            return e0 + min(max(float(np.interp(tt, xs, ys)) - s0, 0.0), s1 - s0)
+    if tt > SEG_E[-1][2]: return TOTAL + tt - SEG_E[-1][2]
+    return None
 
 
 def srt_cues(path):
@@ -428,7 +501,7 @@ def srt_cues(path):
             t1 = next((edit_time(n0 - SRT_START) for (p0, p1), (n0, n1) in zip(keep, keep[1:]) if p1 < s1 + SRT_START <= n0), None)
         if t1 is None: t1 = t0 + 1.0
         cues.append([t0, t1, [l.strip() for l in lines[2:]]])
-    total = sum(k1 - k0 for k0, k1 in keep)
+    total = TOTAL
     cues = [c for c in cues if c[0] < total - 0.3]
     for i, c in enumerate(cues):        # each cue on screen long enough to read, never over the next one or past the end
         nxt = cues[i + 1][0] - 0.02 if i + 1 < len(cues) else total
