@@ -94,7 +94,7 @@ def look_at(k):
     """numbers for frame k (1-based): face box, skin level and colour, headroom, crushed share, sharpness"""
     im = np.asarray(Image.open(os.path.join(work, "%04d.jpg" % k)).convert("RGB"), np.float32) / 255.0
     y = im @ np.array([0.2126, 0.7152, 0.0722], np.float32)
-    d = {"crushed": float((y < 0.04).mean()), "face": faces.get(k)}
+    d = {"crushed": float((y < 0.04).mean()), "face": faces.get(k), "mean": float(y.mean())}
     f = d["face"]
     if f:
         x0, y0 = int(f["x"] + f["w"] * 0.25), int(f["y"] + f["h"] * 0.30)
@@ -103,8 +103,14 @@ def look_at(k):
         if box.size:
             d["skin"] = float(np.median(yb)); d["top"] = float(np.percentile(yb, 98))
             rgb = box.reshape(-1, 3).mean(axis=0); d["rb"] = float(rgb[0] / max(1e-3, rgb[2])); d["rg"] = float(rgb[0] / max(1e-3, rgb[1]))
-            lap = yb[1:-1, 1:-1] * 4 - yb[:-2, 1:-1] - yb[2:, 1:-1] - yb[1:-1, :-2] - yb[1:-1, 2:]
-            d["sharp"] = float(lap.var()) * 1e4
+            # Sharpness: fine detail against coarse detail around the eyes and glasses. The old measure (edge energy
+            # of the whole face box) scored a blurred face HIGHER, because blur keeps the big dark frames of his glasses.
+            from scipy.ndimage import uniform_filter
+            ey = y[int(f["y"] + f["h"] * 0.28):int(f["y"] + f["h"] * 0.58), int(f["x"] + f["w"] * 0.15):int(f["x"] + f["w"] * 0.85)]
+            if ey.size > 400:
+                b3, b9 = uniform_filter(ey, 3), uniform_filter(ey, 9)
+                d["sharp"] = float(np.abs(ey - b3).mean() / (np.abs(b3 - b9).mean() + 1e-4)) * 10
+            else: d["sharp"] = 0.0
         d["headroom"] = f["y"] / im.shape[0]
         d["size"] = f["h"] / im.shape[0]
     return d
@@ -113,6 +119,36 @@ def look_at(k):
 M = [look_at(k + 1) for k in range(len(mids))]
 P = [(look_at(len(mids) + 2 * i + 1), look_at(len(mids) + 2 * i + 2)) for i in range(len(pairs))]
 bad = set()                        # mid frames to box in red
+
+# ---- lip sync: the lips against the sound, in the finished video, per camera (lip_sync.py)
+sync = []
+if plan and shots:
+    wj = os.path.join(folder, "_build", os.path.splitext(os.path.basename(plan["take"]))[0], "words.json")
+    words = json.load(open(wj, encoding="utf-8"))["words"] if os.path.exists(wj) else []
+    gk = VW / float(960 if VW >= VH else 540)                            # grabbed frames -> video pixels
+    for cam in (1, 2):
+        ev = []
+        for x in words:
+            if x["w"][:1].lower() not in "pbm": continue
+            t = et(x["t0"])
+            for i, (t0, t1, c, _) in enumerate(shots):
+                f = M[i].get("face") if i < len(M) else None
+                if c == cam and f and t0 + 1.1 < t < t1 - 1.1 and not any(c0 - 1.1 < x["t0"] < c1 + 1.1 for c0, c1 in cuts):
+                    ev.append([round(t, 3), (f["x"] + f["w"] / 2) * gk, (f["y"] + f["h"] * 0.78) * gk, f["h"] * 0.75 * gk])
+        if len(ev) < 12:
+            if ev or cam == 1: sync.append((cam, None, len(ev), 0.0))
+            continue
+        ej, rj = os.path.join(work, "sync%d_events.json" % cam), os.path.join(work, "sync%d.json" % cam)
+        json.dump(ev, open(ej, "w"))
+        subprocess.run([blender, "-b", "--factory-startup", "-P", os.path.join(HERE, "lip_sync.py"), "--", "--video", video, "--events", ej,
+                        "--out", rj, "--sheet", os.path.join(folder, "%s_lips_cam%d.jpg" % (name, cam))], capture_output=True, text=True)
+        try: r = json.load(open(rj, encoding="utf-8")); sync.append((cam, r["late"] if r["depth"] >= 2.5 else None, r["words"], r["depth"]))
+        except (OSError, ValueError, KeyError): sync.append((cam, None, 0, 0.0))
+    for cam, late, n, depth in sync:
+        if late is None: say("WARN", "lip sync on camera %d could not be measured (%d words, clarity %.1f): watch it" % (cam, n, depth))
+        else: say("FAIL" if abs(late) > 0.12 else "WARN" if abs(late) > 0.07 else "PASS",
+                  "lip sync camera %d: picture %+.0f ms %s the sound (%d words; over 70 ms shows)" % (cam, late * 1000, "behind" if late > 0 else "ahead of", n))
+    for l in plan.get("sync", []): say("INFO", "as recorded, " + l)
 
 # ---- picture
 say("INFO", "%s  %dx%d, %s long, %d shots" % (os.path.basename(video), VW, VH, mmss(length), len(shots) or 0))
@@ -123,8 +159,22 @@ if shots:
     short = [(i, s) for i, s in enumerate(shots) if s[1] - s[0] < 3.0 and i < len(shots) - 1]
     for i, s in short: bad.add(i)
     say("FAIL" if short else "PASS", "no shot under 3 s" if not short else "shots under 3 s at " + ", ".join(mmss(s[0]) for _, s in short))
+    brisk = [s for i, s in enumerate(shots) if 3.0 <= s[1] - s[0] < 4.0 and s[2] == 1 and i < len(shots) - 1]
+    if brisk: say("WARN", "main-camera shots under 4 s (choppy) at " + ", ".join(mmss(s[0]) for s in brisk))
     longs = [s for s in shots if s[1] - s[0] > 30]
     if longs: say("WARN", "shots over 30 s at " + ", ".join(mmss(s[0]) for s in longs))
+# A shot that missed the look: brighter and flatter than every other shot of its camera (Dec 5: two graded stretches
+# one frame apart switched each other off and 19 s went out as recorded; nothing here noticed).
+if shots and len(shots) == len(M):
+    odd = []
+    for cam_ in (1, 2):
+        idx = [i for i in range(len(M)) if shots[i][2] == cam_]
+        if len(idx) < 3: continue
+        mid_ = float(np.median([M[i]["mean"] for i in idx]))
+        odd += [i for i in idx if abs(M[i]["mean"] / max(1e-3, mid_) - 1) > 0.22]
+    for i in odd: bad.add(i)
+    say("FAIL" if odd else "PASS", "every shot carries the look (no shot much brighter or darker than its camera's others)" if not odd
+        else "shots that look ungraded (brightness far from the camera's other shots) at " + ", ".join(mmss(mids[i]) for i in sorted(odd)[:12]))
 missing = [i for i, d in enumerate(M) if not d["face"]]
 for i in missing: bad.add(i)
 say("FAIL" if len(missing) > max(1, len(M) // 10) else "WARN" if missing else "PASS",
@@ -144,15 +194,18 @@ if seen:
         if c1 and c2:
             b1, b2 = np.median([d["skin"] for d in c1]), np.median([d["skin"] for d in c2])
             r1, r2 = np.median([d["rb"] for d in c1]), np.median([d["rb"] for d in c2])
-            off = abs(b1 - b2) > 0.07; col = abs(r1 / r2 - 1) > 0.15
+            off = abs(b1 - b2) > 0.07; col = abs(r1 / r2 - 1) > 0.10
             say("FAIL" if off else "PASS", "the two cameras' faces match in brightness (%.2f and %.2f)" % (b1, b2) if not off
                 else "the two cameras' faces differ in brightness: camera 1 %.2f, camera 2 %.2f" % (b1, b2))
             say("FAIL" if abs(r1 / r2 - 1) > 0.25 else "WARN" if col else "PASS",
                 "the two cameras' skin colour %s (red to blue %.2f and %.2f)" % ("matches" if not col else "differs", r1, r2))
             s1, s2 = np.median([d["sharp"] for d in c1]), np.median([d["sharp"] for d in c2])
-            say("WARN" if min(s1, s2) < 0.45 * max(s1, s2) else "PASS", "face sharpness: camera 1 %.1f, camera 2 %.1f%s" % (
-                s1, s2, " (one camera is much softer)" if min(s1, s2) < 0.45 * max(s1, s2) else ""))
-    tight = [i for i, d in seen if d["headroom"] < 0.03]
+            soft = min(s1, s2) < 0.75 * max(s1, s2)
+            say("FAIL" if min(s1, s2) < 0.6 * max(s1, s2) else "WARN" if soft else "PASS", "face sharpness (eyes and glasses): camera 1 %.1f, camera 2 %.1f%s" % (
+                s1, s2, ": one camera's face is out of focus or much softer" if soft else ""))
+            k1 = np.median([d["crushed"] for i, d in enumerate(M) if shots[i][2] == 1]); k2_ = np.median([d["crushed"] for i, d in enumerate(M) if shots[i][2] == 2])
+            say("FAIL" if max(k1, k2_) > 0.30 else "PASS", "black in the picture: camera 1 %.0f%%, camera 2 %.0f%% (over 30%% on either fails)" % (100 * k1, 100 * k2_))
+    tight = [i for i, d in seen if d["headroom"] < 0.055]             # the face finder's box stops below the top of his hair
     for i in tight: bad.add(i)
     say("FAIL" if tight else "PASS", "room above the head in every shot" if not tight
         else "the head touches the top of the frame at " + ", ".join(mmss(mids[i]) for i in tight[:12]))
@@ -221,6 +274,7 @@ if len(x) > FS:
 
 # ---- captions
 srt = os.path.join(folder, name + ".srt")
+if not os.path.exists(srt) and vertical: srt = os.path.join(folder, name.replace("_9x16", "_16x9") + ".srt")   # the same cues, burned in
 if os.path.exists(srt):
     secs = lambda t: (lambda h, m_, s: int(h) * 3600 + int(m_) * 60 + float(s))(*t.strip().replace(",", ".").split(":"))
     cues = []
@@ -235,6 +289,29 @@ if os.path.exists(srt):
     say("FAIL" if over else "PASS", "%d captions, none overlapping" % len(cues) if not over else "captions overlap at " + ", ".join(mmss(c[0]) for c in over[:10]))
     if brief: say("FAIL" if len(brief) > 2 else "WARN", "captions on screen under half a second at " + ", ".join(mmss(c[0]) for c in brief[:10]))
     if late: say("FAIL", "captions timed after the video ends")
+    # reading speed: nobody reads 9 words in under a second, and 3 words should not sit for 7
+    nw = lambda c: len(c[2].split())
+    fast = [c for c in cues if nw(c) >= 4 and nw(c) / max(0.05, c[1] - c[0]) > 5.5]
+    slow = [c for c in cues if c[1] - c[0] > 6.5 and nw(c) / (c[1] - c[0]) < 0.8]
+    say("FAIL" if fast else "PASS", "every caption can be read in its time" if not fast else
+        "captions too fast to read (over 5.5 words a second) at " + ", ".join("%s (%d words in %.1f s)" % (mmss(c[0]), nw(c), c[1] - c[0]) for c in fast[:10]))
+    if slow: say("WARN", "captions that sit too long for their words at " + ", ".join(mmss(c[0]) for c in slow[:10]))
+    # speech with no caption over it
+    try:
+        cov = np.zeros(int(length * 100) + 2, bool)
+        for c in cues: cov[int(c[0] * 100):int(c[1] * 100) + 1] = True
+        vz = np.zeros(len(cov), bool); vz[voiced[voiced < len(cov)]] = True
+        bare, i, runs = vz & ~cov, 0, []
+        while i < len(bare):
+            if bare[i]:
+                j = i
+                while j < len(bare) and (bare[j] or (j + 30 < len(bare) and bare[j:j + 30].any() and not cov[j:j + 30].any())): j += 1
+                if (j - i) >= 150: runs.append((i / 100.0, (j - i) / 100.0))
+                i = j
+            else: i += 1
+        say("FAIL" if runs else "PASS", "no speech without a caption" if not runs else
+            "speech with no caption: " + ", ".join("%.1f s at %s" % (d_, mmss(t_)) for t_, d_ in runs[:10]))
+    except NameError: pass
 elif not vertical:
     say("WARN", "no captions file beside the video (%s.srt)" % name)
 

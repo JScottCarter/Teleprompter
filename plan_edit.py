@@ -34,8 +34,9 @@ ap.add_argument("--max", type=float, default=20.0, help="longest shot, seconds")
 ap.add_argument("--target", type=float, default=14.0, help="the shot length aimed for")
 ap.add_argument("--lead", type=float, default=0.35, help="seconds kept before the first word")
 ap.add_argument("--hold", type=float, default=0.9, help="seconds kept after the last word (the picture fades over it)")
-ap.add_argument("--slack", type=float, default=1.0, help="a pause this much longer than natural is dead air and is tightened")
+ap.add_argument("--slack", type=float, default=0.6, help="a pause this much longer than natural is dead air and is tightened")
 ap.add_argument("--min-piece", type=float, default=4.0, help="no cut leaves a stretch shorter than this between two cuts")
+ap.add_argument("--no-sync", action="store_true", help="do not measure or correct lip sync")
 ap.add_argument("--no-tighten", action="store_true", help="leave every pause as recorded")
 ap.add_argument("--redo", action="store_true")
 a = ap.parse_args()
@@ -100,6 +101,36 @@ def picture_area(frames, full_w):
 picture, k = picture_area(frames, take_w)
 k_small = k
 print("PLAN picture area x %d-%d, y %d-%d of %dx%d" % (picture[0], picture[2], picture[1], picture[3], take_w, take_h))
+
+
+# ---- 2a. a hand at his face (rubbing his nose, chin on his fist). A shot must not begin on one (review, Dec 5).
+# Skin-coloured picture just under his chin, where there is normally beard, neck and shirt: when it jumps over what is
+# usual around that time, a hand is there.
+def hands_at_face():
+    rows = []
+    for f in faces:
+        fp = os.path.join(work, "frames", "%04d.jpg" % f["f"])
+        if not os.path.exists(fp): continue
+        im = np.asarray(Image.open(fp).convert("RGB"), np.float32)
+        x, y, w, h = [int(f[c]) for c in "xywh"]
+        ck = im[y + int(.45 * h):y + int(.7 * h), x + int(.15 * w):x + int(.85 * w)].reshape(-1, 3)
+        reg = im[y + int(.8 * h):y + int(1.5 * h), max(0, x - int(.15 * w)):x + int(1.15 * w)].reshape(-1, 3)
+        if len(ck) < 20 or len(reg) < 50: continue
+        m = np.median(ck, 0); sm_ = reg.sum(1) + 1
+        d = np.abs(reg / sm_[:, None] - m / m.sum()).sum(1)
+        rows.append(((f["f"] - 1) / fps, float(((d < 0.05) & (sm_ > 0.6 * m.sum()) & (sm_ < 1.5 * m.sum())).mean())))
+    if len(rows) < 40: return []
+    t = np.array([r[0] for r in rows]); v = np.array([r[1] for r in rows])
+    usual = np.array([np.median(v[(t > ti - 20) & (t < ti + 20)]) for ti in t])
+    return [float(ti) for ti, vi, ui in zip(t, v, usual) if vi > ui + 0.10]
+
+
+hand_cache = os.path.join(work, "hands.json")
+if fresh(hand_cache): HANDS = json.load(open(hand_cache))
+else:
+    HANDS = hands_at_face(); json.dump(HANDS, open(hand_cache, "w"))
+hand_at = lambda t: any(t - 0.3 <= h <= t + 1.2 for h in HANDS)
+print("PLAN a hand at his face in %d of the frames looked at" % len(HANDS))
 
 # ---- 2b. the second camera, if this take has one
 cam2 = None
@@ -174,13 +205,33 @@ if os.path.exists(cam2_file):
             if box.size:
                 vals.append(box.reshape(-1, 3).mean(axis=0)); lin.append(((box.reshape(-1, 3) / 255.0) ** 2.2).mean(axis=0))
         return (np.median(vals, axis=0), np.median(lin, axis=0)) if vals else (None, None)
+
+    def colourful(frames_, faces_, fps_, shift, want_inside, g):
+        """how colourful the shirt under his face is (0-1), after gain g on linear light: the cameras differ in this too"""
+        by = {f["f"]: f for f in faces_}; use = []; out_ = []
+        for p in frames_:
+            n = int(os.path.splitext(os.path.basename(p))[0]); t = (n - 1) / fps_ + shift
+            if any(s0 + 1.5 <= t <= s1 - 1.0 for s0, s1 in spans) == want_inside and n in by: use.append((p, by[n]))
+        for p, f in use[::max(1, len(use) // 30)]:
+            im = np.asarray(Image.open(p).convert("RGB"), dtype=np.float32) / 255.0
+            box = im[int(f["y"] + f["h"] * 1.35):int(f["y"] + f["h"] * 1.9), int(f["x"] - f["w"] * 0.2):int(f["x"] + f["w"] * 1.2)]
+            if box.size < 300: continue
+            px = np.clip((box.reshape(-1, 3) ** 2.2) * np.array(g, np.float32), 0, 1) ** (1 / 2.2)
+            mx, mn = px.max(1), px.min(1); ok = mx > 0.12
+            if ok.sum() > 100: out_.append(float(np.median((mx[ok] - mn[ok]) / mx[ok])))
+        return float(np.median(out_)) if out_ else None
     (sa, la), (sb, lb) = skin(frames, faces, fps, 0.0, False), skin(frames2, faces2, fps2, lag, bool(spans))
     match, gain = [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]
     if sa is not None and sb is not None and sb.min() > 8:
         match = [round(float(min(1.6, max(0.6, v))), 3) for v in sa / sb]
         gain = [round(float(min(2.4, max(0.5, v))), 3) for v in la / lb]
         print("PLAN second camera matched to the main one before the look: red x%.2f, green x%.2f, blue x%.2f (linear light)" % tuple(gain))
-    cam2 = {"file": cam2_file, "lag": round(lag, 3), "fps": fps2, "size": [int(w2), int(h2)], "picture": picture2, "match": match,
+    sat = 1.0
+    c1, c2 = colourful(frames, faces, fps, 0.0, False, [1, 1, 1]), colourful(frames2, faces2, fps2, lag, bool(spans), gain)
+    if c1 and c2 and c2 > 0.05:
+        sat = round(float(min(1.15, max(0.45, c1 / c2))), 3)
+        print("PLAN second camera's colour strength set to x%.2f (shirt colour %.2f against the main camera's %.2f)" % (sat, c2, c1))
+    cam2 = {"file": cam2_file, "sat": sat, "lag": round(lag, 3), "fps": fps2, "size": [int(w2), int(h2)], "picture": picture2, "match": match,
             "gain": gain, "spans": spans, "spans_from": "leaning in (guessed)" if guessed else "script marks"}
 
 # ---- 3. words, trim and subtitles
@@ -261,8 +312,11 @@ if not a.no_tighten:
     for p0, p1 in pauses:
         if p0 <= voice0 or p1 >= voice1: continue
         last = word_before(p0)[-1:]
-        keep = 0.65 if last in ".?!" else 0.40 if last in ",;:" else 0.25
-        if p1 - p0 >= keep + a.slack:
+        keep = 0.65 if last in ".?!" else 0.40
+        # inside a phrase a pause is his delivery: a cut there is a jump cut in the middle of a thought (review, Dec 5).
+        # Only dead air (2 s and more) is taken out of a phrase.
+        need = keep + a.slack if last in ".?!,;:" else 2.0
+        if p1 - p0 >= need:
             dead.append((p1 - p0 - keep, round(p0 + keep * 0.45, 2), round(p1 - keep * 0.55, 2), p1 - p0))
 
 # ---- 4. the shot list
@@ -285,7 +339,10 @@ if cam2:
         near = [p for p in pauses if t - 1.5 <= p[0] <= t + 2.5 and p[1] - p[0] >= 0.45 and p[0] > voice0 and p[1] < voice1]
         if near:
             p0, p1 = min(near, key=lambda p: abs(p[0] - t))
-            return (round(p0 + 0.12, 2), round(p1 - 0.15, 2))
+            # the turn is cut out, but the pause between the two lines stays a natural length (0.27 s was a gasp)
+            keep = 0.65 if word_before(p0)[-1:] in ".?!" else 0.45
+            if p1 - p0 <= keep + 0.1: return (round((p0 + p1) / 2, 2), round((p0 + p1) / 2, 2))
+            return (round(p0 + keep * 0.45, 2), round(p1 - keep * 0.55, 2))
         g = gap_before(i) if i else start
         return (g, g)
     for s0, s1 in cam2["spans"]:
@@ -300,8 +357,11 @@ if cam2:
             switches.append((o, n, cam))
 for _, c0, c1, was in sorted(dead, reverse=True):
     edges = [start, end] + [v for c in cuts for v in c[:2]] + [v for s in switches for v in s[:2]]
-    room = a.min_piece if was < 1.8 else 2.5        # silence over 1.8 s is dead air whatever sits next to it
+    room = a.min_piece if was < 2.5 else 2.5        # no shot under 4 s to tidy a pause; but 2.5 s of silence is worse than a short shot
     if overlaps(c0, c1) or any(c0 - room < e <= c0 or c1 <= e < c1 + room for e in edges): continue
+    # inside a line he gives to the second camera a pause is emphasis, and a cut would jump between two near-identical frames
+    if was < 2.0 and any(s0 < c0 and c1 < s1 for s0, s1 in cam2_spans): continue
+    if was < 2.5 and not any(s0 < c0 and c1 < s1 for s0, s1 in cam2_spans) and hand_at(c1): continue   # the new shot would open on a hand at his face
     cuts.append([c0, c1, "pause"])
 cuts.sort()
 in_cam2 = lambda t: any(c0 - 1e-6 <= t < c1 for c0, c1 in cam2_spans)
@@ -320,17 +380,20 @@ comma = [gap_before(i) for i in range(1, len(words)) if words[i - 1]["w"].endswi
 # a change of shot inside a piece only where the voice really pauses there (the sound says so), sentences first
 paused = lambda t: any(p0 - 0.05 <= t <= p1 + 0.2 for p0, p1 in pauses)
 sentence = [t for t in sentence if paused(t)]; comma = [t for t in comma if paused(t)]
+sentence = [t for t in sentence if in_cam2(t) or not hand_at(t)]; comma = [t for t in comma if in_cam2(t) or not hand_at(t)]
 shots = []
+LENGTHS = [a.target, a.target + 6, a.target - 4, a.target + 3, a.target - 2, a.target + 8]   # not a metronome
 for t0, t1, why, cam in pieces:
     cur, first = t0, True
     while True:
-        if t1 - cur <= a.max:
+        tgt = LENGTHS[len(shots) % len(LENGTHS)]
+        if t1 - cur <= max(a.max, tgt + 4):
             shots.append({"t0": round(cur, 2), "t1": round(t1, 2), "why": why if first else kind, "cam": cam}); break
         pick = None
         for kind_, L in (("sentence", sentence), ("comma", comma)):
-            ok = [t for t in L if cur + a.min <= t <= min(cur + a.max, t1 - a.min)]
+            ok = [t for t in L if cur + a.min <= t <= min(cur + max(a.max, tgt + 4), t1 - a.min)]
             if ok:
-                pick = (min(ok, key=lambda t: abs(t - (cur + a.target))), kind_); break
+                pick = (min(ok, key=lambda t: abs(t - (cur + tgt))), kind_); break
         if not pick:
             if t1 - cur <= a.max * 1.5:   # no pause to cut on: hold the shot rather than cut mid-phrase
                 shots.append({"t0": round(cur, 2), "t1": round(t1, 2), "why": why if first else kind, "cam": cam}); break
@@ -374,7 +437,67 @@ for s in shots:
         h = np.median([f["h"] * k_small for f in inside])
         s["face"] = [round(float(cx)), round(float(cy)), round(float(h))]
 
-plan = {"take": take, "fps": fps, "size": [int(take_w), int(take_h)], "picture": picture,
+# ---- 6. lip sync. A webcam's picture can sit half a second behind the sound and nothing in the file says so (the
+# SlimFit's did on Dec 4; the laptop camera's did not). Measured from the lips on words that start with P, B or M.
+def lip_sync(video, wk, fcs, f_fps, kk, shift, is_fresh):
+    """seconds this file's picture is late against its sound (0 when it cannot be told), and how it was found"""
+    res = os.path.join(wk, "sync.json")
+    if not is_fresh(res):
+        ft = np.array([(f["f"] - 1) / f_fps for f in fcs]) if fcs else np.array([])
+        ev = []
+        for x in words:
+            if x["w"][:1].lower() not in "pbm" or not len(ft): continue
+            t = x["t0"] - shift; i = int(np.argmin(np.abs(ft - t)))
+            if abs(ft[i] - t) > 1.0: continue
+            f = fcs[i]; ev.append([round(t, 3), (f["x"] + f["w"] / 2) * kk, (f["y"] + f["h"] * 0.78) * kk, f["h"] * 0.75 * kk])
+        json.dump(ev, open(os.path.join(wk, "sync_events.json"), "w"))
+        run([find_blender(), "-b", "--factory-startup", "-P", os.path.join(HERE, "lip_sync.py"), "--", "--video", video,
+             "--events", os.path.join(wk, "sync_events.json"), "--out", res, "--sheet", os.path.join(wk, "sync_lips.jpg")])
+    r = json.load(open(res, encoding="utf-8"))
+    return (r["late"] if r["words"] >= 12 and r["depth"] >= 2.5 and abs(r["late"]) <= 0.9 else None), r
+
+sync_note = []
+if not a.no_sync:
+    print("PLAN checking the lips against the sound...", flush=True)
+    late, r = lip_sync(take, work, faces, fps, k_small, 0.0, fresh)
+    if late is None: sync_note.append("main camera: lip sync could not be measured (%d words, clarity %.1f): left as recorded" % (r["words"], r["depth"]))
+    else: sync_note.append("main camera: the picture was %+.0f ms %s the sound (%d words): corrected" % (late * 1000, "behind" if late > 0 else "ahead of", r["words"]))
+    picture_late = late or 0.0
+    if cam2:
+        late2, r2 = lip_sync(cam2["file"], work2, faces2, fps2, k2, cam2["lag"], fresh2)
+        if late2 is None and late is not None and faces2:
+            # his mouth is too small or too turned in the second camera to read. Both cameras see the same head move:
+            # compare the two pictures, with the sound lined up (cam_sync.py), and carry the main camera's figure over.
+            cs = os.path.join(work2, "camsync.json")
+            if not fresh2(cs):
+                f1t = np.array([(f["f"] - 1) / fps for f in faces]); f2t = np.array([(f["f"] - 1) / fps2 for f in faces2]); wins = []
+                for t in np.linspace(start + 5, end - 25, 10):
+                    i, j = int(np.argmin(np.abs(f1t - (t + 8)))), int(np.argmin(np.abs(f2t - (t + 8 - cam2["lag"]))))
+                    if abs(f1t[i] - (t + 8)) > 2 or abs(f2t[j] - (t + 8 - cam2["lag"])) > 2: continue
+                    fa, fb = faces[i], faces2[j]
+                    wins.append([round(float(t), 3), round(float(t - cam2["lag"]), 3),
+                                 (fa["x"] + fa["w"] / 2) * k_small, (fa["y"] + fa["h"] / 2) * k_small, fa["h"] * 1.5 * k_small,
+                                 (fb["x"] + fb["w"] / 2) * k2, (fb["y"] + fb["h"] / 2) * k2, fb["h"] * 1.5 * k2])
+                json.dump(wins, open(os.path.join(work2, "camsync_windows.json"), "w"))
+                run([find_blender(), "-b", "--factory-startup", "-P", os.path.join(HERE, "cam_sync.py"), "--", "--a", take, "--b", cam2["file"],
+                     "--windows", os.path.join(work2, "camsync_windows.json"), "--out", cs])
+            c = json.load(open(cs, encoding="utf-8"))
+            if c.get("b_after_a") is not None and c.get("spread", 9) <= 0.15 and abs(late + c["b_after_a"]) <= 0.9:
+                late2 = round(late + c["b_after_a"], 3)
+                sync_note.append("second camera: the picture was %+.0f ms %s the sound (its head movement against the main camera's, %d stretches): corrected" % (
+                    late2 * 1000, "behind" if late2 > 0 else "ahead of", c["windows"]))
+                cam2["picture_late"] = late2
+                for s_ in sync_note: print("PLAN " + s_, flush=True)
+                sync_note_done = True
+        if late2 is None: sync_note.append("second camera: lip sync could not be measured (%d words, clarity %.1f): left as recorded" % (r2["words"], r2["depth"]))
+        elif cam2.get("picture_late") == late2 and "sync_note_done" in dir(): pass
+        else: sync_note.append("second camera: the picture was %+.0f ms %s the sound (%d words): corrected" % (late2 * 1000, "behind" if late2 > 0 else "ahead of", r2["words"]))
+        cam2["picture_late"] = late2 or 0.0
+    if "sync_note_done" not in dir():
+        for s_ in sync_note: print("PLAN " + s_, flush=True)
+else: picture_late = 0.0
+
+plan = {"take": take, "fps": fps, "size": [int(take_w), int(take_h)], "picture": picture, "picture_late": picture_late, "sync": sync_note,
         "start": round(start, 2), "end": round(end, 2), "voice": [round(voice0, 2), round(voice1, 2)],
         "cuts": [[c[0], c[1]] for c in cuts], "cut_why": [c[2] for c in cuts], "srt": srt, "srt_start": wd["start"], "shots": shots}
 if cam2: plan["cam2"] = cam2
@@ -398,6 +521,8 @@ notes = ["NOTES for %s" % base, ""]
 if wd.get("not_said"):
     notes += ["Script lines that were not spoken (left out of the captions):"] + ['  "%s"' % t for t in wd["not_said"]] + [""]
 notes += ["Cuts (take seconds):"] + (["  %7.2f-%7.2f  %5.2f s  %s" % (c[0], c[1], c[1] - c[0], c[2]) for c in cuts] or ["  none"]) + [""]
+_hc = [sh["t0"] for sh in shots[1:] if sh.get("cam", 1) != 2 and hand_at(sh["t0"])]
+if _hc: notes += ["Shots that open with a hand at his face (they hide a cut or a camera change, so they could not move):"] + ["  %7.2f" % t for t in _hc] + [""]
 heard = [h for h in wd.get("heard", []) if norm(h[0])]
 if heard:
     import difflib

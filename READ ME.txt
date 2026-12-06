@@ -232,12 +232,19 @@ JUST TALK (no script)
   3. Two cameras. You turn in the silence between two lines: that silence is cut out, so the first camera ends on
      your last word and the second starts on your first. The second camera is matched to the main one BEFORE the
      look (brightness and colour of your face, measured where you face each camera).
-  4. The look. The background blur's focus follows the depth at your face every frame, on each camera, so leaning
-     in or sitting further back never softens your face. Only the stretches each camera is used for are graded.
+     Lip sync (Dec 5): webcams record picture and sound out of step and nothing in the file says so (the Samsung
+     SlimFit's picture was 447 ms behind its sound). lip_sync.py measures it from your lips closing on words that
+     start with P, B or M, and the edit slides the picture to fit. A second camera whose mouth is too small to read
+     is measured against the main one by head movement (cam_sync.py). <take>_notes.txt says what was found.
+  4. The look. The background blur's focus follows the depth at your face, on each camera, so leaning in or sitting
+     further back never softens your face. Your whole head (hair, ears, glasses) is held at your face's depth so the
+     blur cannot eat your hair. Only the stretches each camera is used for are graded.
   5. Sound. Clipped peaks are rebuilt, then -14 LUFS with a -1.5 dB limiter.
   6. The check. qa_edit.py looks at the middle of every shot and both sides of every cut, reads the sound and the
      captions, and writes <take>_16x9_QA.txt (PASS / WARN / FAIL with times) and <take>_16x9_QA.jpg (every shot and
-     every cut, failures boxed in red). The Make the video window shows the verdict. It cannot hear: listen once.
+     every cut, failures boxed in red). It measures lip sync in the finished video (<take>_16x9_lips_cam1.jpg shows
+     the mouth around each word it used), face sharpness on each camera, speech with no caption, captions too fast
+     to read and dead air. The Make the video window shows the verdict. It cannot hear: listen once.
   Everything each step printed is kept in edit\_build\<take>_log.txt, so a failed run can be read afterwards.
   A 12-minute two-camera take takes about 45 minutes the first time (depth for the blur is the long part and is
   kept); a rerun with a new look about 25.
@@ -246,8 +253,9 @@ JUST TALK (no script)
   A stumble: make_edit.py <take.mp4> --cut 45.6-51.1 (take seconds; the shot changes at the cut).
   Leave every pause as recorded: --no-tighten. Change shots: edit <take>_edit.json, then run again.
   Files: make_edit.py (runs it all), plan_edit.py (cut and shot list), prep_take.py (frames + audio),
-  track_face.ps1 (Windows face detector), take_srt.py (word times, captions), depth_take.py and focus_track.py
-  (blur depth and focus), grade_take.py (the look), edit_take.py (the render), qa_edit.py (the check).
+  track_face.ps1 (Windows face detector), take_srt.py (word times, captions), lip_sync.py and cam_sync.py (picture
+  against sound), depth_take.py and focus_track.py (blur depth and focus), grade_take.py (the look), edit_take.py
+  (the render), qa_edit.py (the check).
   The studio's roles (cut, colour, sound, words, quality) are written down as agents in .claudegents\.
 
 

@@ -150,6 +150,88 @@ if a.start or times[0][0] < 0.5:
 for k in range(1, len(times)):                 # keep monotonic
     times[k][0] = max(times[k][0], times[k - 1][0])
     times[k][1] = max(times[k][1], times[k][0] + 0.05)
+# Where Whisper lost the thread it packs a run of words into a blink and leaves the word after them hanging over
+# seconds of speech (Dec 5: nine words in 0.3 s, then "of an absolute" for 7 s). The sound knows better: every word
+# needs voice in proportion to its length. Runs that are starved of voice next to words drowning in it are spread
+# over the voice that is really there.
+_cum = np.concatenate([[0.0], np.cumsum(loud.astype(np.float64)) * 0.02])            # seconds of voice up to each 20 ms step
+_C = lambda t: float(np.interp(t, np.arange(len(_cum)) * 0.02, _cum))
+_wt = np.array([len(re.sub(r"[^A-Za-z0-9']", "", w)) + 2.0 for w in words])
+_st = [t[0] for t in times] + [times[-1][1]]
+_d = np.array([_C(_st[k + 1]) - _C(_st[k]) for k in range(len(words))])
+_rate = float(np.median(_d / _wt))
+_starved = _d < 0.25 * _rate * _wt
+_bloated = _d > 3.0 * _rate * _wt + 0.6
+_bad = np.where(_starved | _bloated)[0]
+_fixed = 0
+k = 0
+while k < len(_bad):
+    e = k
+    while e + 1 < len(_bad) and _bad[e + 1] - _bad[e] <= 3: e += 1
+    i0, i1 = max(0, _bad[k] - 1), min(len(words), _bad[e] + 2)
+    if _starved[i0:i1].any() and _bloated[i0:i1].any() and i1 - i0 >= 3:
+        c0, c1 = _C(_st[i0]), _C(_st[i1]); grid = np.arange(len(_cum)) * 0.02
+        share = np.concatenate([[0.0], np.cumsum(_wt[i0:i1])]) / _wt[i0:i1].sum()
+        new = [float(np.interp(c0 + (c1 - c0) * s_, _cum, grid)) for s_ in share]        # voice time back to clock time
+        new[0], new[-1] = _st[i0], _st[i1]
+        for q in range(i1 - i0):
+            times[i0 + q] = [new[q], max(new[q] + 0.05, new[q + 1])]
+        _fixed += 1
+        print("retimed from the sound: \"%s\" (%.1f-%.1f s)" % (" ".join(words[i0:i1])[:70], _st[i0], _st[i1]))
+    k = e + 1
+for k in range(1, len(times)):
+    times[k][0] = max(times[k][0], times[k - 1][0]); times[k][1] = max(times[k][1], times[k][0] + 0.05)
+# A second opinion on WHEN: Whisper hangs a small word ("and", "For", "to") on the end of the phrase before a pause,
+# seconds before he says it, and the caption that starts with it comes up early (Dec 5 review: "and of Right" 2.4 s
+# early). The literal model (wav2vec2, literal_words.py) times each sound where it is. Where both agree on the word
+# and disagree on the time by more than 0.3 s, the literal time is used.
+try:
+    import os as _os, sys as _sys
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    from literal_words import literal_words as _lit
+    _lw = [(t0_, t1_, norm(w_)) for t0_, t1_, w_ in _lit(x, sr) if norm(w_)]
+    _sm = difflib.SequenceMatcher(None, [norm(w_) for w_ in words], [w_[2] for w_ in _lw], autojunk=False)
+    _moved = 0
+    for _op, _i1, _i2, _j1, _j2 in _sm.get_opcodes():
+        if _op != "equal" or _i2 - _i1 < 2: continue           # a lone matching word may be the wrong "and"
+        for _q in range(_i2 - _i1):
+            _a, _b = _lw[_j1 + _q][0], _lw[_j1 + _q][1]
+            if abs(times[_i1 + _q][0] - _a) > 0.3:
+                times[_i1 + _q] = [_a - 0.04, max(_b, _a + 0.08)]; _moved += 1
+            elif times[_i1 + _q][1] - _b > 0.5:                 # the end ran on over a pause
+                times[_i1 + _q][1] = _b + 0.1
+    print("checked against the literal model: %d word times moved" % _moved)
+    for k in range(1, len(times)):
+        times[k][0] = max(times[k][0], times[k - 1][0]); times[k][1] = max(times[k][1], times[k][0] + 0.05)
+        times[k - 1][1] = min(times[k - 1][1], max(times[k - 1][0] + 0.05, times[k][0])) if times[k][0] - times[k - 1][0] > 0.05 else times[k - 1][1]
+except Exception as _e:
+    print("literal time check skipped (%s)" % str(_e).splitlines()[0][:120])
+# A word Whisper stretched back over a pause starts its caption seconds before he says it (Dec 5 review: "Free and
+# Independent States" on screen 2.4 s early). The sound decides: where a word's time holds a real silence, the word is
+# on the side with more voice.
+_snapped = 0
+for k in range(len(times)):
+    i0, i1 = int(times[k][0] / 0.02), min(len(loud), int(times[k][1] / 0.02))
+    if i1 - i0 < 30: continue                                   # under 0.6 s: no room for a pause
+    v = np.asarray(loud[i0:i1], dtype=bool)
+    best = (0, 0); j = 0                                         # the longest silence inside the word's time
+    while j < len(v):
+        if v[j]: j += 1; continue
+        e = j
+        while e < len(v) and not v[e]: e += 1
+        if e - j > best[1] - best[0]: best = (j, e)
+        j = e
+    g0, g1 = best
+    if g1 - g0 < 20: continue                                    # under 0.4 s is how he speaks
+    before, after = int(v[:g0].sum()), int(v[g1:].sum())
+    if after >= before and after >= 3:
+        times[k][0] = (i0 + g1) * 0.02 - 0.06; _snapped += 1
+        if k > 0: times[k - 1][1] = min(times[k - 1][1], max(times[k - 1][0] + 0.05, (i0 + g0) * 0.02 + 0.15))
+    elif before > after and before >= 3:
+        times[k][1] = (i0 + g0) * 0.02 + 0.12; _snapped += 1
+if _snapped: print("moved to the voice: %d words whose time ran over a pause" % _snapped)
+for k in range(1, len(times)):
+    times[k][0] = max(times[k][0], times[k - 1][0]); times[k][1] = max(times[k][1], times[k][0] + 0.05)
 if a.auto_trim:
     a.start = round(max(0.0, times[0][0] - a.lead), 2)
     a.end = round(min(len(x) / sr, times[-1][1] + a.hold), 2)
@@ -182,7 +264,7 @@ for k, wd in enumerate(words):
         flush()
     elif (nxt_len > a.max_chars * 2 or dur > 6) and not (
             # let a sentence that ends within two words finish in this cue instead of orphaning "with him."
-            nxt_len <= a.max_chars * 2 + 12 and dur < 6.5 and
+            nxt_len <= a.max_chars * 2 + 6 and dur < 6.5 and
             any(words[j].endswith((".", "?", "!")) for j in range(k + 1, min(k + 3, len(words))))):
         # too long: break after the last comma in the cue if there is one, else before a weak word
         commas = [i for i, j in enumerate(cur[:-1]) if words[j].endswith((",", ";", ":"))]
@@ -209,7 +291,10 @@ def two_lines(t):
             + (14 if norm(ws[i - 1]) in WEAK else 0)
         if best is None or score < best[0]:
             best = (score, l1 + "\n" + l2)
-    return best[1] if best else t
+    if best is None:                                           # too long for two tidy lines: the most even split, never one long line
+        i = min(range(1, len(ws)), key=lambda i: abs(len(" ".join(ws[:i])) - len(" ".join(ws[i:]))))
+        return " ".join(ws[:i]) + "\n" + " ".join(ws[i:])
+    return best[1]
 
 def ts(s):
     s = max(0.0, s); h = int(s // 3600); m = int(s % 3600 // 60); sec = s % 60

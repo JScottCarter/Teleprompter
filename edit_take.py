@@ -274,8 +274,8 @@ src = os.path.abspath(a.picture) if a.picture else take
 #   max:    the most the source is ever enlarged. A webcam is soft: every enlargement shows.
 #   eye:    where the middle of the head sits, as a share of the frame height from the top
 #   head:   the space kept above the top of the head, as a share of the frame height
-SIZES = {"16x9": {"wide": 0.30, "medium": 1.25, "close": 1.50, "max": 1.75, "eye": 0.40, "head": 0.09},
-         "9x16": {"wide": 0.20, "medium": 1.20, "close": 1.40, "max": 2.40, "eye": 0.34, "head": 0.10}}
+SIZES = {"16x9": {"wide": 0.30, "medium": 1.38, "close": 1.50, "max": 1.75, "eye": 0.40, "head": 0.17, "floor": 1.0},
+         "9x16": {"wide": 0.20, "medium": 1.12, "close": 1.40, "max": 2.50, "eye": 0.36, "head": 0.10, "floor": 1.06}}
 
 
 def framing(face, size, pic=None):
@@ -285,7 +285,9 @@ def framing(face, size, pic=None):
     fx, fy, fh = face
     s_min = max(OW / (px1 - px0), OH / (py1 - py0))
     top = max(S["max"], s_min)
-    s_w = min(top, max(s_min, OH * S["wide"] / fh))
+    # vertical: a window as tall as the whole picture cannot be moved, and his eyes sit where the camera put them
+    # (half way down, the caption on his chin). A little tighter than the minimum leaves room to lift him.
+    s_w = min(top, max(s_min * S["floor"], OH * S["wide"] / fh))
     s = min(top, s_w * {"wide": 1.0, "medium": S["medium"], "close": S["close"]}[size])
     s = min(s, max(s_min, OH * 0.62 / fh))              # the head never taller than 62% of the frame
     cw, ch = OW / s, OH / s
@@ -319,7 +321,7 @@ for k0, k1, sh in parts:                               # one strip per piece, bu
     two = bool(sh and sh.get("cam") == 2 and C2 and os.path.exists(src2))
     if two:
         # the same moment in the second file: it started C2["lag"] seconds after the main one
-        g0 = max(0, int(round((k0 - C2["lag"]) * fps))); g1 = g0 + (f1 - f0)
+        g0 = max(0, int(round((k0 - C2["lag"] + C2.get("picture_late", 0.0)) * fps))); g1 = g0 + (f1 - f0)   # a late picture: show later frames
         st = sed.strips.new_movie("cam2_%02d" % len(strips), src2, channel=2, frame_start=cursor - g0)
         st.frame_offset_start = g0
         st.frame_offset_end = max(0, st.frame_duration - g1)
@@ -333,9 +335,11 @@ for k0, k1, sh in parts:                               # one strip per piece, bu
         print("EDIT shot %6.2f-%6.2f %-6s x%.2f  camera 2" % (k0, k1, sh["size"], s_))
         strips.append(st); cursor += f1 - f0
         continue
-    st = sed.strips.new_movie("take%02d" % len(strips), src, channel=2, frame_start=cursor - f0)
-    st.frame_offset_start = f0
-    st.frame_offset_end = max(0, st.frame_duration - f1)
+    # the picture may sit behind the sound in the recording (plan "picture_late", from the lips): show later frames
+    late_f = int(round((plan.get("picture_late", 0.0) if plan else 0.0) * fps)); p0, p1 = f0 + late_f, f1 + late_f
+    st = sed.strips.new_movie("take%02d" % len(strips), src, channel=2, frame_start=cursor - p0)
+    st.frame_offset_start = max(0, p0)
+    st.frame_offset_end = max(0, st.frame_duration - p1)
     if sh:
         s_, cx, cy = framing(sh["face"], sh["size"])
         st.transform.scale_x = st.transform.scale_y = s_
@@ -417,10 +421,12 @@ def srt_cues(path):
             t0 = next((edit_time(n0 - SRT_START) for (p0, p1), (n0, n1) in zip(keep, keep[1:]) if p1 < s0 + SRT_START <= n0), None)
         if t0 is None or t0 < -0.5: continue
         t0 = max(0.0, t0)
-        # a cue never runs past the jump cut after it (the rest of it was cut out)
-        piece_end = next((edit_time(p1 - SRT_START) for p0, p1 in keep if p0 - SRT_START - 1e-3 <= s0 <= p1 - SRT_START), None)
+        # the cue's words run on after a jump cut (only silence was cut): its end goes through the cut with them.
+        # Ending it at the cut flashed 11 words for a second and left the next 4 s of speech bare (review, Dec 5).
         t1 = edit_time(s1)
-        t1 = min(v for v in (t1, piece_end) if v is not None) if (t1, piece_end) != (None, None) else t0 + 1.0
+        if t1 is None:
+            t1 = next((edit_time(n0 - SRT_START) for (p0, p1), (n0, n1) in zip(keep, keep[1:]) if p1 < s1 + SRT_START <= n0), None)
+        if t1 is None: t1 = t0 + 1.0
         cues.append([t0, t1, [l.strip() for l in lines[2:]]])
     total = sum(k1 - k0 for k0, k1 in keep)
     cues = [c for c in cues if c[0] < total - 0.3]
@@ -443,12 +449,12 @@ if a.burn and a.srt:
         c = sed.strips.new_effect("cap%03d" % k, "TEXT", channel=4, frame_start=f0, length=max(4, f1 - f0))
         c.text = " ".join(lines) if vertical else "\n".join(lines)   # vertical: one block, wrapped to the narrow frame
         if capfont: c.font = capfont
-        c.font_size = int(round(W * 0.048 if vertical else H * 0.044)); c.color = (1, 1, 1, 1)
+        c.font_size = int(round(W * 0.045 if vertical else H * 0.044)); c.color = (1, 1, 1, 1)
         c.use_box, c.box_color, c.box_margin = True, (0.03, 0.04, 0.05, 0.62), 0.012
         if hasattr(c, "box_roundness"): c.box_roundness = 0.5
         c.use_shadow, c.shadow_color, c.shadow_blur, c.shadow_offset = True, (0, 0, 0, 0.5), 0.5, 0.01
-        c.wrap_width = 0.88 if vertical else 0.9
-        c.location = (0.5, 0.17 if vertical else 0.07)            # vertical: below the chin, above the app's buttons
+        c.wrap_width = 0.92 if vertical else 0.9
+        c.location = (0.5, 0.162 if vertical else 0.07)            # vertical: below the chin, above the app's buttons
         c.anchor_x, c.anchor_y = "CENTER", "BOTTOM"; c.alignment_x = "CENTER"
     print("EDIT burned in %d caption cues" % len(blocks))
 snd = sed.strips.new_sound("voice", voice, channel=1, frame_start=1)

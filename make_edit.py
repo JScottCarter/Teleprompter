@@ -28,6 +28,8 @@ ap.add_argument("--cut", help="stretches to remove, take seconds: 45.6-51.1[,70.
 ap.add_argument("--look", help="a look name or file (default: the one picked in the Look window)")
 ap.add_argument("--no-grade", action="store_true", help="cut the take as recorded (no look)")
 ap.add_argument("--shapes", default="16x9,9x16")
+ap.add_argument("--cam2-tweak", default="Sharpening=15,Clarity=8,Shadows=25,Blacks=-4,Contrast=40", help="look sliders changed for the second camera only (Name=value,...); '' for none")
+ap.add_argument("--cam2-lift", type=float, default=1.0, help="second camera brighter (over 1) or darker before the look, when the check says the two faces differ in brightness")
 ap.add_argument("--redo", action="store_true", help="make the plan's steps again (face, words)")
 ap.add_argument("--out", help="the edit folder (default: <takes>\\..\\edit). A new folder keeps an earlier edit to compare with")
 ap.add_argument("--no-tighten", action="store_true", help="leave every pause as recorded")
@@ -98,7 +100,7 @@ def graded(picture, stamp, make):
     json.dump(stamp, open(side, "w", encoding="utf-8"))
 
 
-def used(pl, cam, shift=0.0, pad=0.4):
+def used(pl, cam, shift=0.0, pad=0.75):
     """the stretches of a camera's file the edit shows, as grade_take's --only (seconds in that file)"""
     spans = []
     for s in pl["shots"]:
@@ -136,7 +138,12 @@ for take in a.takes:
     def focus_for(face_json, depth_dir, out_json):
         """the focus follows his face (focus_track.py); None if it cannot be worked out"""
         if not (blur and os.path.isdir(depth_dir) and os.path.exists(face_json)): return None
-        code = run([sys.executable, os.path.join(HERE, "focus_track.py"), "--face", face_json, "--depth", depth_dir, "--out", out_json], ok_codes=(0, 1))
+        head = os.path.normpath(depth_dir) + "_head"
+        newer = lambda p, q: os.path.exists(p) and os.path.exists(q) and os.path.getmtime(p) >= os.path.getmtime(q)
+        if newer(out_json, face_json) and os.path.isdir(head) and len(os.listdir(head)) >= len(os.listdir(depth_dir)) and                 json.load(open(out_json)).get("head") == head:
+            return out_json
+        code = run([sys.executable, os.path.join(HERE, "focus_track.py"), "--face", face_json, "--depth", depth_dir, "--out", out_json,
+                    "--head", head], ok_codes=(0, 1))
         return out_json if code == 0 else None
 
     picture = None
@@ -146,14 +153,14 @@ for take in a.takes:
             print("DEPTH finding depth for the background blur (about as long as the take itself)...", flush=True)
             run([sys.executable, os.path.join(HERE, "depth_take.py"), "--take", take, "--out", DEPTH])
         picture = os.path.join(edit, base + "_graded_" + lookname + ".mp4")
-        only = used(pl, 1)
-        stamp = {"take": [take, os.path.getmtime(take)], "look": look, "only": only, "focus": bool(blur), "v": 2}
+        only = used(pl, 1, -pl.get("picture_late", 0.0))          # a late picture: the frames shown come later in the file
+        stamp = {"take": [take, os.path.getmtime(take)], "look": {k: v for k, v in look.items() if not k.startswith("Vignette")}, "only": only, "focus": bool(blur), "v": 4}
 
         def make():
             fj = focus_for(os.path.join(work, "face.json"), depth, os.path.join(work, "focus.json"))
             secs = sum(float(p.split("-")[1]) - float(p.split("-")[0]) for p in only.split(","))
             print("GRADE applying the look '%s' to the %d s of the take the edit uses (%s)..." % (lookname, secs, minutes(secs * 30 / 14)), flush=True)
-            cmd = [os.path.join(HERE, "grade_take.py"), "--", "--take", take, "--look", a.look, "--out", edit, "--only", only, "--depth", depth]
+            cmd = [os.path.join(HERE, "grade_take.py"), "--", "--take", take, "--look", a.look, "--out", edit, "--only", only, "--depth", depth + "_head" if fj else depth]
             if fj: cmd += ["--focus", fj]
             run(blend(*cmd))
             os.replace(os.path.join(edit, base + "_graded.mp4"), picture)
@@ -166,20 +173,19 @@ for take in a.takes:
         os.makedirs(b2, exist_ok=True)
         picture2 = os.path.join(edit, base + "_cam2_graded_" + lookname + ".mp4")
         d2 = os.path.join(DEPTH, "cam2")
-        only2 = used(pl, 2, pl["cam2"]["lag"])
-        gain = pl["cam2"].get("gain", [1, 1, 1])
-        stamp2 = {"take": [c2, os.path.getmtime(c2)], "look": look, "only": only2, "focus": bool(blur), "gain": gain, "v": 2}
+        only2 = used(pl, 2, pl["cam2"]["lag"] - pl["cam2"].get("picture_late", 0.0))
+        gain = [round(v * a.cam2_lift, 3) for v in pl["cam2"].get("gain", [1, 1, 1])]
+        stamp2 = {"take": [c2, os.path.getmtime(c2)], "look": {k: v for k, v in look.items() if not k.startswith("Vignette")}, "only": only2, "focus": False, "gain": gain, "sat": pl["cam2"].get("sat"), "tweak": a.cam2_tweak, "v": 4}
 
         def make2():
-            if blur and not os.path.isdir(os.path.join(d2, base + "_depth")):
-                print("DEPTH finding depth for the second camera's background blur...", flush=True)
-                run([sys.executable, os.path.join(HERE, "depth_take.py"), "--take", c2, "--out", d2])
-            fj = focus_for(os.path.join(b2, "face.json"), os.path.join(d2, base + "_depth"), os.path.join(b2, "focus.json"))
+            # no background blur on the second camera: it is a side angle with a plain wall behind him, the blur gained
+            # nothing there and its edge ate his hair, ear and hands (review, Dec 5)
             secs = sum(float(p.split("-")[1]) - float(p.split("-")[0]) for p in only2.split(","))
-            print("GRADE applying the look '%s' to the second camera's %d s (%s)..." % (lookname, secs, minutes(secs * 30 / 14)), flush=True)
-            cmd = [os.path.join(HERE, "grade_take.py"), "--", "--take", c2, "--look", a.look, "--out", b2,
-                   "--depth", os.path.join(d2, base + "_depth"), "--only", only2, "--gain", ",".join("%g" % v for v in gain)]
-            if fj: cmd += ["--focus", fj]
+            print("GRADE applying the look '%s' to the second camera's %d s (%s)..." % (lookname, secs, minutes(secs * 30 / 45)), flush=True)
+            cmd = [os.path.join(HERE, "grade_take.py"), "--", "--take", c2, "--look", a.look, "--out", b2, "--no-blur",
+                   "--only", only2, "--gain", ",".join("%g" % v for v in gain)]
+            if pl["cam2"].get("sat"): cmd += ["--sat", "%g" % pl["cam2"]["sat"]]
+            if a.cam2_tweak: cmd += ["--tweak", a.cam2_tweak]
             run(blend(*cmd))
             os.replace(os.path.join(b2, base + "_graded.mp4"), picture2)
         graded(picture2, stamp2, make2)

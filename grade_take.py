@@ -37,6 +37,9 @@ ap.add_argument("--serve", action="store_true", help="for the Teleprompter's Loo
 ap.add_argument("--depth", help="depth frames folder; default %LOCALAPPDATA%/Teleprompter/depth/<take>_depth")
 ap.add_argument("--focus", help="focus_track.py's json: the Focus Depth follows his face frame by frame (the look's own value is the fallback)")
 ap.add_argument("--gain", help="r,g,b on linear light BEFORE the look: brings a second camera to the main one (plan_edit.py's cam2 gain)")
+ap.add_argument("--sat", type=float, help="blues x this BEFORE the look (a second camera that records a blue shirt more vivid than the main one)")
+ap.add_argument("--no-blur", action="store_true", help="no background blur (a camera with a plain wall behind him: nothing to gain, and the blur's edge errors go)")
+ap.add_argument("--tweak", help="Name=value,... : look sliders changed for this run only (a second, lower-resolution camera needs less sharpening and softer shadows than the main one)")
 ap.add_argument("--only", help="seconds, a-b[,c-d]: the look is rendered only there, the rest passes through untouched (the stretches the edit uses)")
 a = ap.parse_args(argv)
 
@@ -73,6 +76,7 @@ def read_look(path):
 
 
 GAIN = [float(v) for v in a.gain.split(",")] if a.gain else None
+SAT = a.sat if a.sat and abs(a.sat - 1.0) > 0.02 else None
 if GAIN and max(abs(v - 1) for v in GAIN) < 0.01: GAIN = None
 
 
@@ -115,6 +119,13 @@ def build_look(depth=None):
         for k in range(3): gc.inputs[k].default_value = GAIN[k]
         gc.inputs[3].default_value = 1.0
         img = mix("MULTIPLY", img, gc.outputs[0], 1.0)
+    if SAT:         # and its blues: this camera records a blue shirt far more vivid than the main one does, while its
+        # skin has LESS colour. Pulling all colour down (tried Dec 5) left a grey face; so only the blues go toward grey.
+        sp = N.new("CompositorNodeSeparateColor"); L.new(img, sp.inputs[0])
+        other = math("MAXIMUM", sp.outputs[0], sp.outputs[1])
+        blue = math("MULTIPLY", math("DIVIDE", math("SUBTRACT", sp.outputs[2], other), math("ADD", sp.outputs[2], 0.02)), 3.0, clamp=True)
+        gy = N.new("CompositorNodeRGBToBW"); L.new(img, gy.inputs[0])
+        img = mix("MIX", img, gy.outputs[0], math("MULTIPLY", blue, 1.0 - SAT))
     # white balance: the slider says what colour the light was (Lightroom's sense: higher = warmer result)
     wb = N.new("CompositorNodeColorBalance")
     wb.inputs["Type"].default_value = "White Point"
@@ -287,6 +298,7 @@ else:
     sc.frame_start, sc.frame_end = 1, mv.frame_final_end - 1
     ddir = a.depth or os.path.join(os.environ.get("LOCALAPPDATA", ""), "Teleprompter", "depth", base + "_depth")
     dfiles = sorted(f for f in os.listdir(ddir) if f.endswith(".png")) if os.path.isdir(ddir) else []
+if a.no_blur: dfiles = []
 mod = mv.modifiers.new("Look", "COMPOSITOR")
 if a.image:
     print("GRADE still image %s" % take)
@@ -298,6 +310,8 @@ else:
     print("GRADE no depth frames (run depth_take.py): Background Blur does nothing")
 mod.node_group = build_look(depth)
 look = read_look(a.look)
+for _kv in (a.tweak.split(",") if a.tweak else []):
+    _k, _v = _kv.split("="); look[_k.strip()] = float(_v)
 set_look(mod, look)
 print("GRADE look %s: %s" % (os.path.basename(a.look), ", ".join("%s %g" % kv for kv in look.items())))
 
@@ -305,7 +319,13 @@ print("GRADE look %s: %s" % (os.path.basename(a.look), ", ".join("%s %g" % kv fo
 FOCUS = json.load(open(a.focus))["focus"] if a.focus and os.path.exists(a.focus) and depth and not a.image else None
 ONLY = None
 if a.only and not a.image:
-    ONLY = [(int(float(p.split("-")[0]) * fps), int(float(p.split("-")[1]) * fps) + 2) for p in a.only.split(",") if "-" in p]
+    _raw = sorted((int(float(p.split("-")[0]) * fps), int(float(p.split("-")[1]) * fps) + 2) for p in a.only.split(",") if "-" in p)
+    ONLY = []
+    for _f0, _f1 in _raw:
+        # stretches that touch are one stretch: the "off" key after one landed on top of the next one's "on" key and
+        # left 19 s of the Declaration ungraded (Dec 5)
+        if ONLY and _f0 <= ONLY[-1][1] + 3: ONLY[-1] = (ONLY[-1][0], max(ONLY[-1][1], _f1))
+        else: ONLY.append((_f0, _f1))
 if FOCUS or ONLY:
     _fid = slider_ids(mod)["Focus Depth"]
     _fal = slider_ids(mod)["Focus Falloff"]
@@ -320,7 +340,24 @@ if FOCUS or ONLY:
             # blur on a camera that sees him further back in its depth range
             getattr(m.properties.inputs, _fal).value = max(1.0, look["Focus Falloff"] * v / max(1.0, look["Focus Depth"]))
         if ONLY is not None: m.enable = any(f0 <= f <= f1 for f0, f1 in ONLY)
-    bpy.app.handlers.frame_change_pre.append(_per_frame)
+    bpy.app.handlers.frame_change_pre.append(_per_frame)      # stills and the Look window (frame_set)
+    # The video render does NOT see what a handler sets (found Dec 5: the focus never moved and the look ran over the
+    # whole take). Keyframes it does see. Focus every 3rd frame; the look switched on one frame either side of a stretch.
+    _m = mod; _fd = getattr(_m.properties.inputs, _fid); _ff = getattr(_m.properties.inputs, _fal)
+    _last = sc.frame_end
+    if FOCUS:
+        for f in range(1, _last + 1, 3):
+            if ONLY is not None and not any(f0 - 3 <= f <= f1 + 3 for f0, f1 in ONLY): continue
+            v = FOCUS[min(len(FOCUS) - 1, f - 1)]
+            _fd.value = v; _fd.keyframe_insert("value", frame=f)
+            _ff.value = max(1.0, look["Focus Falloff"] * v / max(1.0, look["Focus Depth"])); _ff.keyframe_insert("value", frame=f)
+    if ONLY is not None:
+        _m.enable = False; _m.keyframe_insert("enable", frame=1)
+        for f0, f1 in ONLY:
+            f0 = max(2, f0)
+            _m.enable = False; _m.keyframe_insert("enable", frame=f0 - 1)
+            _m.enable = True; _m.keyframe_insert("enable", frame=f0); _m.keyframe_insert("enable", frame=f1)
+            _m.enable = False; _m.keyframe_insert("enable", frame=f1 + 1)
     print("GRADE %s%s" % ("focus follows the face" if FOCUS else "", (", look on %d stretch(es) only" % len(ONLY)) if ONLY else ""))
 
 
