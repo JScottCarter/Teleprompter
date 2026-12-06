@@ -257,7 +257,7 @@ namespace Prompter
                     string outText = "", err = "";
                     try
                     {
-                        var psi = new ProcessStartInfo(py, "\"" + System.IO.Path.Combine(appDir, "sound_check.py") + "\" --dir \"" + workDir + "\" --desc \"" + d.Replace("\"", "'") + "\" --room 3");
+                        var psi = new ProcessStartInfo(py, "\"" + System.IO.Path.Combine(EditorHome.Dir(appDir), "sound_check.py") + "\" --dir \"" + workDir + "\" --desc \"" + d.Replace("\"", "'") + "\" --room 3");
                         psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
                         psi.StandardOutputEncoding = Encoding.UTF8;
                         psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";

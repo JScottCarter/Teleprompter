@@ -25,6 +25,25 @@ using System.Windows.Threading;
 
 namespace Prompter
 {
+    // The editor (make_edit.py, the looks, the voice tools) is its own program in its own folder since Dec 6, 2026.
+    // Found like the tts folder: TAKE_EDITOR, or a "TakeEditor" folder beside this one. The Look, Sound check,
+    // Make video and Build podcast windows run its scripts; recording and the prompter need nothing from it.
+    public static class EditorHome
+    {
+        public static string Dir(string appDir)
+        {
+            var cands = new System.Collections.Generic.List<string>();
+            string env = Environment.GetEnvironmentVariable("TAKE_EDITOR");
+            if (!string.IsNullOrEmpty(env)) cands.Add(env);
+            cands.Add(System.IO.Path.Combine(appDir, "..", "TakeEditor"));
+            cands.Add(appDir);
+            foreach (string c in cands)
+                try { if (System.IO.File.Exists(System.IO.Path.Combine(c, "make_edit.py"))) return System.IO.Path.GetFullPath(c); } catch { }
+            return System.IO.Path.GetFullPath(System.IO.Path.Combine(appDir, "..", "TakeEditor"));
+        }
+        public static bool Found(string appDir) { return System.IO.File.Exists(System.IO.Path.Combine(Dir(appDir), "make_edit.py")); }
+    }
+
     // ------------------------------------------------------------------ settings
     public class Settings
     {
@@ -1415,10 +1434,11 @@ namespace Prompter
         void MakeVideo(string startTake)
         {
             if (state != State.Idle) { Toast("Stop the take first"); return; }
+            if (!EditorHome.Found(appDir)) { Toast("The editor is not installed: put the TakeEditor folder beside the Teleprompter folder"); return; }
             if (videoWin != null) { videoWin.Activate(); return; }
             review.StopPlayer();
             string tts = FindTts();
-            videoWin = new VideoMaker(appDir, TakesDir(), tts == null ? null : System.IO.Path.Combine(tts, ".venv", "Scripts", "python.exe"), FindBlender(), startTake, (mp4, heading) =>
+            videoWin = new VideoMaker(EditorHome.Dir(appDir), TakesDir(), tts == null ? null : System.IO.Path.Combine(tts, ".venv", "Scripts", "python.exe"), FindBlender(), startTake, (mp4, heading) =>
             {
                 if (((Border)help.Tag).Visibility == Visibility.Visible) ToggleHelp();
                 review.Show(mp4, heading, 0); Activate();
@@ -1431,9 +1451,10 @@ namespace Prompter
         void BuildPodcast()
         {
             if (state != State.Idle) { Toast("Stop the take first"); return; }
+            if (!EditorHome.Found(appDir)) { Toast("The editor is not installed: put the TakeEditor folder beside the Teleprompter folder"); return; }
             if (builderWin != null) { builderWin.Activate(); return; }
             review.StopPlayer();
-            builderWin = new PodcastBuilder(appDir, TakesDir(), FindBlender(), cfg, SaveSoon, (wav, heading) =>
+            builderWin = new PodcastBuilder(EditorHome.Dir(appDir), TakesDir(), FindBlender(), cfg, SaveSoon, (wav, heading) =>
             {
                 if (!File.Exists(wav)) { Toast("The podcast file is missing: " + wav, 8); return; }
                 if (((Border)help.Tag).Visibility == Visibility.Visible) ToggleHelp();
@@ -1722,6 +1743,7 @@ namespace Prompter
         void OpenSoundCheck()
         {
             if (state != State.Idle) { Toast("Stop the take first"); return; }
+            if (!EditorHome.Found(appDir)) { Toast("The editor is not installed: put the TakeEditor folder beside the Teleprompter folder"); return; }
             if (soundWin != null) { soundWin.Activate(); return; }
             string tts = FindTts();
             if (tts == null) { Toast("The Python environment (tts) was not found: see READ ME, WHISPER ENVIRONMENT", 8); return; }
@@ -2955,6 +2977,7 @@ namespace Prompter
         void OpenLook()
         {
             if (state != State.Idle) { Toast("Stop the take first"); return; }
+            if (!EditorHome.Found(appDir)) { Toast("The editor is not installed: put the TakeEditor folder beside the Teleprompter folder"); return; }
             if (lookWin != null) { lookWin.Activate(); return; }
             string blender = FindBlender();
             if (blender == null) { Toast("Blender not found: set TELEPROMPTER_BLENDER"); return; }
@@ -2987,7 +3010,7 @@ namespace Prompter
                     t.Start();
                 }, err => done("err " + err));
             };
-            lookWin = new LookWindow(appDir, TakesDir(), blender, py, tts == null ? "" : System.IO.Path.Combine(tts, "hf-cache"), snap);
+            lookWin = new LookWindow(EditorHome.Dir(appDir), TakesDir(), blender, py, tts == null ? "" : System.IO.Path.Combine(tts, "hf-cache"), snap);
             lookWin.SetStartStyle(cfg.LightStyle);
             lookWin.LiveChanged += on => { lookLive = on; };
             lookWin.Closed += (s, e) => { lookWin = null; lookLive = false; };

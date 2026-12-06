@@ -1,3 +1,8 @@
+NOTE (Dec 6, 2026): the editor is its own program now, in the TakeEditor folder beside this one (make_edit.py,
+Edit Take.bat, Tune Look.bat, Make Podcast.bat, the looks folder, the voice tools). The Look, Sound check, Make video
+and Build podcast windows find it there (or where TAKE_EDITOR points). Recording and the prompter need nothing from it.
+The sections below on editing still describe it; the files they name are in TakeEditor.
+
 TELEPROMPTER
 ============
 
