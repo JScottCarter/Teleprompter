@@ -423,7 +423,7 @@ namespace Prompter
 
         readonly string appDir, python, blender; readonly Action<string, string> watch;
         ComboBox takeBox; CheckBox wideBox, tallBox, lookBox; TextBlock status; ProgressBar bar; TextBox log;
-        Button makeBtn, wideBtn, tallBtn, folderBtn;
+        Button makeBtn, wideBtn, tallBtn, folderBtn, reviewBtn;
         Process proc; readonly StringBuilder output = new StringBuilder(); string take, lastStep = ""; int stepN, stepCount; bool finished;
 
         public VideoMaker(string appDir, string takesDir, string python, string blender, string startTake, Action<string, string> watch)
@@ -466,8 +466,12 @@ namespace Prompter
             makeBtn = Btn("Make the video", true, Make);
             wideBtn = Btn("▶  Watch the wide one", true, () => Watch("_16x9")); tallBtn = Btn("▶  Watch the tall one", true, () => Watch("_9x16"));
             folderBtn = Btn("Open its folder", false, () => { string f = Out("_16x9"); if (!File.Exists(f)) f = Out("_9x16"); if (File.Exists(f)) Process.Start("explorer.exe", "/select,\"" + f + "\""); });
-            wideBtn.Visibility = tallBtn.Visibility = folderBtn.Visibility = Visibility.Collapsed;
-            btns.Children.Add(makeBtn); btns.Children.Add(wideBtn); btns.Children.Add(tallBtn); btns.Children.Add(folderBtn);
+            // "Review this edit": the editor's expert reviewers (the user's own AI) read the finished edit. It runs in its own
+            // console window (Review Edit (AI).bat in the editor's folder), says what it will send, and asks before sending.
+            reviewBtn = Btn("Review this edit", false, ReviewEdit);
+            reviewBtn.ToolTip = "Your own AI reads the measurements of this edit and lists what to fix. It asks before anything is sent.";
+            wideBtn.Visibility = tallBtn.Visibility = folderBtn.Visibility = reviewBtn.Visibility = Visibility.Collapsed;
+            btns.Children.Add(makeBtn); btns.Children.Add(wideBtn); btns.Children.Add(tallBtn); btns.Children.Add(folderBtn); btns.Children.Add(reviewBtn);
             root.Children.Add(btns);
             log = new TextBox { IsReadOnly = true, Background = Panel, Foreground = Dim, BorderThickness = new Thickness(0), FontFamily = new FontFamily("Consolas"), FontSize = 12,
                 Height = 110, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, TextWrapping = TextWrapping.NoWrap, Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed };
@@ -511,8 +515,17 @@ namespace Prompter
             take = Take(); bool w = File.Exists(Out("_16x9")), t = File.Exists(Out("_9x16"));
             wideBtn.Visibility = w ? Visibility.Visible : Visibility.Collapsed; tallBtn.Visibility = t ? Visibility.Visible : Visibility.Collapsed;
             folderBtn.Visibility = w || t ? Visibility.Visible : Visibility.Collapsed;
+            reviewBtn.Visibility = w && File.Exists(System.IO.Path.Combine(appDir, "Review Edit (AI).bat")) ? Visibility.Visible : Visibility.Collapsed;
             makeBtn.Content = w || t ? "Make it again" : "Make the video";
             status.Foreground = Dim; status.Text = w || t ? "This take already has a video. Watch it, or make it again (for a new look, say)." : "Allow about three minutes for each minute of the take the first time. Most of that is the look; you can leave it running.";
+        }
+
+        void ReviewEdit()
+        {
+            string f = Out("_16x9"), bat = System.IO.Path.Combine(appDir, "Review Edit (AI).bat");
+            if (!File.Exists(f) || !File.Exists(bat)) return;
+            try { Process.Start(new ProcessStartInfo(bat, "\"" + System.IO.Path.GetDirectoryName(f) + "\"") { UseShellExecute = true, WorkingDirectory = appDir, WindowStyle = ProcessWindowStyle.Hidden }); }
+            catch (Exception ex) { status.Text = "Could not start the review: " + ex.Message; status.Foreground = Coral; }
         }
 
         void Watch(string shape)
@@ -542,7 +555,7 @@ namespace Prompter
             psi.EnvironmentVariables["TELEPROMPTER_BLENDER"] = blender; psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
             output.Clear(); log.Text = ""; log.Visibility = Visibility.Visible; finished = false; lastStep = ""; stepN = 0;
             stepCount = 1 + (lookBox.IsChecked == true ? 1 : 0) + shapes.Count; bar.Maximum = stepCount; bar.Value = 0; bar.Visibility = Visibility.Visible;
-            wideBtn.Visibility = tallBtn.Visibility = folderBtn.Visibility = Visibility.Collapsed;
+            wideBtn.Visibility = tallBtn.Visibility = folderBtn.Visibility = reviewBtn.Visibility = Visibility.Collapsed;
             makeBtn.IsEnabled = false; makeBtn.Content = "Working..."; takeBox.IsEnabled = false;
             began = DateTime.Now; Step("finding your face and timing your words...");
             try
@@ -625,6 +638,7 @@ namespace Prompter
             }
             wideBtn.Visibility = w ? Visibility.Visible : Visibility.Collapsed; tallBtn.Visibility = t ? Visibility.Visible : Visibility.Collapsed;
             folderBtn.Visibility = Visibility.Visible;
+            reviewBtn.Visibility = w && File.Exists(System.IO.Path.Combine(appDir, "Review Edit (AI).bat")) ? Visibility.Visible : Visibility.Collapsed;
         }
     }
 }
