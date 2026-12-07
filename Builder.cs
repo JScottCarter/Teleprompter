@@ -524,7 +524,9 @@ namespace Prompter
         {
             string f = Out("_16x9"), bat = System.IO.Path.Combine(appDir, "Review Edit (AI).bat");
             if (!File.Exists(f) || !File.Exists(bat)) return;
-            try { Process.Start(new ProcessStartInfo(bat, "\"" + System.IO.Path.GetDirectoryName(f) + "\"") { UseShellExecute = true, WorkingDirectory = appDir, WindowStyle = ProcessWindowStyle.Hidden }); }
+            // the edit folder holds every take's video, so the review is told which take this is
+            string name = System.IO.Path.GetFileNameWithoutExtension(f); name = name.Substring(0, name.Length - "_16x9".Length);
+            try { Process.Start(new ProcessStartInfo(bat, "\"" + System.IO.Path.GetDirectoryName(f) + "\" \"" + name + "\"") { UseShellExecute = true, WorkingDirectory = appDir, WindowStyle = ProcessWindowStyle.Hidden }); }
             catch (Exception ex) { status.Text = "Could not start the review: " + ex.Message; status.Foreground = Coral; }
         }
 
