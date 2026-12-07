@@ -1,7 +1,8 @@
 NOTE (Dec 6, 2026): the editor is its own program now, in the TakeEditor folder beside this one (make_edit.py,
-Edit Take.bat, Tune Look.bat, Make Podcast.bat, the looks folder, the voice tools). The Look, Sound check, Make video
-and Build podcast windows find it there (or where TAKE_EDITOR points). Recording and the prompter need nothing from it.
-The sections below on editing still describe it; the files they name are in TakeEditor.
+Edit Take.bat, Tune Look.bat, Make Podcast.bat, Review Edit (AI).bat, the looks folder, the voice tools). The Look,
+Sound check, Make the video and Build the podcast windows find it there (or where TAKE_EDITOR points). Recording and
+the prompter need nothing from it. The sections below on editing describe how the editor is used from this app; every
+.py and .bat file they name is in the TakeEditor folder, not in this one, and TakeEditor\READ ME.txt is the full guide.
 
 TELEPROMPTER
 ============
@@ -161,19 +162,24 @@ FILES
   Teleprompter.ps1  launcher (compiles Teleprompter.cs at start, about 2 seconds)
   Teleprompter.cs   the app          recorder.ps1  camera and audio-only recording, face detection, camera controls
   whisper_follow.py voice follow (Whisper on the GPU)
+  Look.cs           the Look window (G)
+  Podcast.cs        the Sound check window (N)
+  Review.cs         the take review card (sound verdict, waveform, playback)
+  Builder.cs        the Build the podcast window and the Make the video window (with its Review this edit button)
+  take_audio.ps1    pulls the sound out of a video take so the card can judge it
+  voice\            sound check results, one per mic (local, not in git)
+
+  In the TakeEditor folder beside this one (not here):
   take_srt.py       subtitles for a take, worded like the script, timed to what was said
   Edit Take.bat     first-pass edit: punch-in cuts, the look, 16:9 + 9:16 (see FIRST-PASS EDIT)
   edit_take.py      Blender edit of a take: automatic cut with 1 s lead-in and hold, -14 LUFS, crop,
                     optional burned-in captions (--burn) and voice cleanup (--clean)
   voice_clean.py    EQ, "air" and room tone for band-limited mics (--profile: a sound check's settings instead)
-  Podcast.cs        the Sound check window (N)     sound_check.py  compares the mics and chooses the settings
-  Review.cs         the take review card (sound verdict, waveform, playback)
-  Builder.cs        the Build the podcast window and the Make the video window
-  take_audio.ps1    pulls the sound out of a video take so the card can judge it
+  sound_check.py    compares the mics and chooses the settings (run by the Sound check window)
   voice_chain.py    measures a voice and applies a profile: low cut, noise reduction, tone, de-esser, compressor, air
-  voice\            sound check results, one per mic (local, not in git)
   voice_blend.py    blends a second mic's top end into a podcast take
   pause_trim.py     tightens pauses and flags possible misspeaks (Whisper)     audacity_ctl.py  drives Audacity
+  Review Edit (AI).bat   the review window that the Review this edit button opens (see REVIEW THIS EDIT)
   Look.cs           the Look window (G)       grade_take.py  the look in Blender (also --serve for the window)
   depth_take.py     depth per frame for the background blur (Depth Anything V2 Small, Apache-2.0)
   looks\            named looks (evening.json, office.json); _active.txt names the one Edit Take uses
@@ -188,7 +194,7 @@ WHISPER ENVIRONMENT (voice follow, subtitles, voice cleanup)
   TELEPROMPTER_TTS environment variable, or a "tts" folder here, beside this folder, or in the Blender project
   beside it (on this machine: C:\Users\jscot\AI Projects\Blender\tts).
 
-EDITING A TAKE (run from this folder)
+EDITING A TAKE (run from the TakeEditor folder)
   blender.exe -b --factory-startup -P edit_take.py -- --take take.mp4 --crop 318,180,1320 --srt take.srt [--burn]
      prints the cut it chose, e.g. "cut 4.54 to 82.22 s"
   Faster in Balanced power mode (77 s -> 44 s on this laptop): put the Blender project's launcher in front,
@@ -200,7 +206,7 @@ EDITING A TAKE (run from this folder)
 
 AUDACITY (hand edits after a take; Claude can drive it)
   A portable Audacity 3.7.9 sits beside this folder (..\Audacity; scripting switched on in its Portable Settings).
-  audacity_ctl.py sends it commands while you watch and listen in its window:
+  audacity_ctl.py (in the TakeEditor folder) sends it commands while you watch and listen in its window:
     <tts>\.venv\Scripts\python.exe audacity_ctl.py open take.wav       new project with the take
     ... audacity_ctl.py cut 12.4 15.1       remove a stretch (seconds)      ... silence 40.2 40.6    mute a breath or click
     ... audacity_ctl.py labels              regions you marked with Ctrl+B  ... export out.wav       (or .mp3)
@@ -214,6 +220,21 @@ FIRST-PASS EDIT (menu > Takes > Make the video from a take, or Edit Take.bat)
   It shows each step in plain words, then: Watch the wide one / the tall one (on the strip's review card) and Open
   its folder. A take that already has a video offers Watch straight away. Same steps as the .bat below.
 
+REVIEW THIS EDIT (your own AI reads the finished edit and lists what to fix)
+  It needs the TakeEditor folder beside this one, and a take that already has a wide (16:9) video.
+  1. Right-click the strip, then click Takes, then "Make the video from a take...".
+  2. In the box at the top of the Make the video window, click the take.
+  3. Click the "Review this edit" button (the last button in the row under the progress line). The button turns into
+     "Review window is open" and the line above the buttons says the review window is opening.
+  4. A white window named "Review this edit" opens in front. It names the take, checks the edit on this PC, then
+     shows what would be sent, to which AI, and about how much.
+  5. Click "Send" to go on, or "Don't send" to stop. Nothing is sent before you click Send.
+  6. When it has finished, click "Open the notes" in that window to read what the reviewers found (REVIEW.md, in the
+     edit folder under review\round_N). Nothing in your video is changed by the review.
+  7. Close the review window. The button in the Make the video window becomes "Review this edit" again.
+  Only one review runs at a time: while the review window is open the button cannot be clicked again.
+  Which AI is used, and how to switch it off, is set in the editor: see TakeEditor\READ ME.txt.
+
 JUST TALK (no script)
   With no script loaded, Record (or "Just talk, no script" on the welcome screen) starts a free take: the strip
   shows the time and "press Stop when you are done". Takes are named talk_take_NN in Documents\Teleprompter\takes.
@@ -221,7 +242,7 @@ JUST TALK (no script)
   edit\<take>_transcript.txt. Correct that file by hand and make the video again to fix a caption.
   The welcome screen also has "I am recording: a video / a podcast", the same switch as menu > Mode.
 
-  Drag a take (or several) onto Edit Take.bat. In the "edit" folder beside the takes folder you get:
+  Drag a take (or several) onto Edit Take.bat (in the TakeEditor folder). In the "edit" folder beside the takes folder you get:
     <take>_16x9.mp4 + <take>_16x9.srt   YouTube (upload the .srt as subtitles)
     <take>_9x16.mp4                     Shorts, Reels, TikTok (captions burned in, above the app's buttons)
     <take>_edit.json                    the shot list (hand-editable), plus a .blend for each shape
@@ -264,11 +285,11 @@ JUST TALK (no script)
   shot (the size changes either side, like any cut). The check compares its face and sound with the take's.
   The video to watch is copied to <project>\WATCH with a plain name (v7 WIDE (YouTube) - ..., v7 TALL (phone) - ...).
   Leave every pause as recorded: --no-tighten. Change shots: edit <take>_edit.json, then run again.
-  Files: make_edit.py (runs it all), plan_edit.py (cut and shot list), prep_take.py (frames + audio),
+  Files, all in the TakeEditor folder: make_edit.py (runs it all), plan_edit.py (cut and shot list), prep_take.py (frames + audio),
   track_face.ps1 (Windows face detector), take_srt.py (word times, captions), lip_sync.py and cam_sync.py (picture
   against sound), depth_take.py and focus_track.py (blur depth and focus), grade_take.py (the look), edit_take.py
   (the render), qa_edit.py (the check).
-  The studio's roles (cut, colour, sound, words, quality) are written down as agents in .claudegents\.
+  The studio's roles (cut, colour, sound, words, quality) are written down as agents in TakeEditor\.claude\agents\.
 
 
 PODCAST (audio only)
@@ -281,7 +302,8 @@ PODCAST (audio only)
   Do it again when you change mic, room or distance. Headset mics are unticked: testing one puts it in call mode.
   Podcast mode (D): takes record the mic only, as lossless <script>_take_NN.wav, opened the way the sound check found
   best. No camera, no blackout, no screen light. The mic level is put back when the mic is released.
-  The settings are saved per mic in voice\ and copied beside the takes as voice_profile.json; Make Podcast uses them.
+  The settings are saved per mic in voice\ and copied beside the takes as voice_profile.json; Make Podcast (the
+  TakeEditor folder's Make Podcast.bat, and the Build the podcast window) uses them.
   Video takes use the sound check too: the same mic opens with the checked level and, when the check chose it,
   with Windows' own processing off (raw). Saving a sound check keeps the mode you are in (video or podcast).
   edit_take.py --clean uses voice_profile.json beside the take for the voice settings.
@@ -312,7 +334,7 @@ PODCAST (audio only)
   Each take in the list has a play button and a sound mark (good sound, quiet, too loud in places, silent); a
   silent take is never ticked for you. To cut off a false start: play the take, and press "Start here" when the
   real start comes ("From the top" undoes it).
-  Pick the best take of each part and drag them all onto "Make Podcast.bat". It trims each take to the first and last
+  Pick the best take of each part and drag them all onto "Make Podcast.bat" (in the TakeEditor folder). It trims each take to the first and last
   word (skipping the countdown), joins them with a short pause, cleans the voice, sets -16 LUFS and writes
   podcast.wav + podcast.mp3 in a "podcast" folder beside the takes. The last line shows the length vs 7-9 minutes.
   Exact cuts: edit_podcast.py --seg "take.mp4@4.5-130.2" (seconds).

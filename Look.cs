@@ -26,6 +26,18 @@ namespace Prompter
         public string Group, Name, Unit; public double Def, Min, Max, Step;
         public LookControl(string g, string n, double d, double lo, double hi, double step, string unit)
         { Group = g; Name = n; Def = d; Min = lo; Max = hi; Step = step; Unit = unit; }
+        // The number typed in a slider's box, with or without its unit ("5000 K", "12", "0,5"). Most sliders have no unit,
+        // and "12".Replace("", "") throws: that was the "String cannot be of zero length" error box (Nov 26).
+        public bool TryRead(string text, out double v)
+        {
+            string t = (text ?? "").Trim(), u = (Unit ?? "").Trim();
+            if (u.Length > 0) { int i = t.IndexOf(u, StringComparison.OrdinalIgnoreCase); if (i >= 0) t = t.Remove(i, u.Length); }
+            t = t.Trim().Replace(',', '.');
+            if (t.StartsWith("+")) t = t.Substring(1);
+            if (!double.TryParse(t, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v)) return false;
+            if (double.IsNaN(v) || double.IsInfinity(v)) return false;
+            v = Math.Max(Min, Math.Min(Max, v)); return true;
+        }
 
         // Same names, ranges and defaults as CONTROLS in grade_take.py (Blender reads the values by name).
         public static readonly LookControl[] All = {
@@ -339,7 +351,7 @@ namespace Prompter
             box.KeyDown += (o, e) =>
             {
                 if (e.Key != Key.Enter) return;
-                double v; if (double.TryParse(box.Text.Replace(c.Unit, "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v)) s.Value = Math.Max(c.Min, Math.Min(c.Max, v));
+                double v; if (c.TryRead(box.Text, out v)) s.Value = v;
                 else box.Text = Fmt(c, s.Value);
             };
             box.LostFocus += (o, e) => { box.Text = Fmt(c, s.Value); };

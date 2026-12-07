@@ -1,4 +1,4 @@
-"""Live speech follower for the teleprompter: Whisper small.en on the GPU, offline.
+r"""Live speech follower for the teleprompter: Whisper small.en on the GPU, offline.
 
 The teleprompter streams raw microphone audio (16 kHz, mono, 16-bit) to stdin. Output lines:
   ready <device>        model loaded

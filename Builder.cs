@@ -156,7 +156,8 @@ namespace Prompter
                     {
                         string id = new string(br.ReadChars(4)); long size = br.ReadUInt32();
                         if (id == "fmt ") { br.ReadInt32(); br.ReadInt32(); byteRate = br.ReadInt32(); fs.Position += size - 12; }
-                        else if (id == "data") return byteRate > 0 ? Math.Min(size, fs.Length - fs.Position) / (double)byteRate : 0;
+                        // a size of 0 or 0xFFFFFFFF is a recorder that never went back to fill it in: the sound runs to the end of the file
+                        else if (id == "data") return byteRate > 0 ? Math.Min(size == 0 || size == 0xFFFFFFFFL ? long.MaxValue : size, fs.Length - fs.Position) / (double)byteRate : 0;
                         else fs.Position += size + (size & 1);
                     }
                 }
@@ -424,12 +425,12 @@ namespace Prompter
         readonly string appDir, python, blender; readonly Action<string, string> watch;
         ComboBox takeBox; CheckBox wideBox, tallBox, lookBox; TextBlock status; ProgressBar bar; TextBox log;
         Button makeBtn, wideBtn, tallBtn, folderBtn, reviewBtn;
-        Process proc; readonly StringBuilder output = new StringBuilder(); string take, lastStep = ""; int stepN, stepCount; bool finished;
+        Process proc; System.Windows.Threading.DispatcherTimer reviewTick; DateTime reviewBegan; bool reviewSeen; readonly StringBuilder output = new StringBuilder(); string take, lastStep = ""; int stepN, stepCount; bool finished;
 
         public VideoMaker(string appDir, string takesDir, string python, string blender, string startTake, Action<string, string> watch)
         {
             this.appDir = appDir; this.python = python; this.blender = blender; this.watch = watch;
-            Title = "Make the video"; Width = 760; Height = 560; MinWidth = 560; MinHeight = 440; Background = Back; Topmost = true;
+            Title = "Make the video"; Closed += (s, e) => { if (reviewTick != null) { reviewTick.Stop(); reviewTick = null; } }; Width = 760; Height = 560; MinWidth = 560; MinHeight = 440; Background = Back; Topmost = true;
             WindowStartupLocation = WindowStartupLocation.CenterScreen; FontFamily = new FontFamily("Segoe UI");
             var root = new StackPanel { Margin = new Thickness(22, 16, 22, 16) };
             root.Children.Add(new TextBlock { Text = "Make the video", Foreground = Ink, FontSize = 22, FontWeight = FontWeights.Bold });
@@ -524,10 +525,56 @@ namespace Prompter
         {
             string f = Out("_16x9"), bat = System.IO.Path.Combine(appDir, "Review Edit (AI).bat");
             if (!File.Exists(f) || !File.Exists(bat)) return;
+            // one review at a time: a second click used to open a second window
+            if (reviewTick != null || ReviewWindowOpen())
+            { status.Foreground = Gold; status.Text = "The review window is already open. If you cannot see it, look for \"Review this edit\" on the taskbar."; return; }
             // the edit folder holds every take's video, so the review is told which take this is
             string name = System.IO.Path.GetFileNameWithoutExtension(f); name = name.Substring(0, name.Length - "_16x9".Length);
-            try { Process.Start(new ProcessStartInfo(bat, "\"" + System.IO.Path.GetDirectoryName(f) + "\" \"" + name + "\"") { UseShellExecute = true, WorkingDirectory = appDir, WindowStyle = ProcessWindowStyle.Hidden }); }
+            try
+            {
+                Process.Start(new ProcessStartInfo(bat, "\"" + System.IO.Path.GetDirectoryName(f) + "\" \"" + name + "\"") { UseShellExecute = true, WorkingDirectory = appDir, WindowStyle = ProcessWindowStyle.Hidden });
+                status.Foreground = Gold; status.Text = "The review window is opening (a few seconds). It asks before anything is sent.";
+                reviewBtn.IsEnabled = false; reviewBtn.Content = "Review window is open";
+                // The .bat hands over to its own window and ends at once, so the window itself is watched: the button
+                // comes back when that window has closed (or never appeared within 25 seconds).
+                reviewBegan = DateTime.Now; reviewSeen = false;
+                reviewTick = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+                reviewTick.Tick += (s, e) =>
+                {
+                    bool open = ReviewWindowOpen();
+                    if (open) { reviewSeen = true; return; }
+                    if (reviewSeen || (DateTime.Now - reviewBegan).TotalSeconds > 25) ReviewClosed();
+                };
+                reviewTick.Start();
+            }
             catch (Exception ex) { status.Text = "Could not start the review: " + ex.Message; status.Foreground = Coral; }
+        }
+
+        // the editor's review windows are PowerShell windows whose titles start with "Review"
+        // (this app is a PowerShell process too, so it leaves itself out)
+        static string reviewTitle = "Review";
+        static bool ReviewWindowOpen()
+        {
+            try
+            {
+                int me = Process.GetCurrentProcess().Id;
+                foreach (var p in Process.GetProcessesByName("powershell"))
+                    using (p) { try { if (p.Id != me && (p.MainWindowTitle ?? "").StartsWith(reviewTitle, StringComparison.OrdinalIgnoreCase)) return true; } catch { } }
+            }
+            catch { }
+            return false;
+        }
+
+        void ReviewClosed()
+        {
+            if (reviewTick != null) { reviewTick.Stop(); reviewTick = null; }
+            reviewBtn.IsEnabled = true; reviewBtn.Content = "Review this edit";
+            if (status.Text.StartsWith("The review window is"))
+            {
+                status.Foreground = reviewSeen ? Dim : Coral;
+                status.Text = reviewSeen ? "The review window was closed. Its notes, if it made any, are in the edit folder: Open its folder, then review."
+                                         : "The review window did not open. Try again, or drag the edit folder onto \"Review Edit (AI).bat\" in the TakeEditor folder to see why.";
+            }
         }
 
         void Watch(string shape)
