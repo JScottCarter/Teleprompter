@@ -215,6 +215,8 @@ AUDACITY (hand edits after a take; Claude can drive it)
   Audacity 4 has no scripting pipe yet, so it cannot be driven this way; keep it for your own use.
 
 FIRST-PASS EDIT (menu > Takes > Make the video from a take, or Edit Take.bat)
+  Since Dec 8, 2026 both of these open the Take Editor's own window with the take picked (TakeEditor\READ ME.txt);
+  what follows describes the older window, used only when the TakeEditor folder has no TakeEditor.ps1.
   In the app: menu > Takes > Make the video from a take... (or the "Make the video" button on a video take's review
   card). Pick the take, tick wide (16:9), tall (9:16) or both, and whether to use your look, press Make the video.
   It shows each step in plain words, then: Watch the wide one / the tall one (on the strip's review card) and Open

@@ -1437,6 +1437,22 @@ namespace Prompter
             if (!EditorHome.Found(appDir)) { Toast("The editor is not installed: put the TakeEditor folder beside the Teleprompter folder"); return; }
             if (videoWin != null) { videoWin.Activate(); return; }
             review.StopPlayer();
+            // The Take Editor has its own window since Dec 7, 2026 (make, review, fix): one window for the job, whether it
+            // is opened from here or on its own. The window below is only for an older TakeEditor folder without it.
+            string editorWindow = System.IO.Path.Combine(EditorHome.Dir(appDir), "TakeEditor.ps1");
+            if (System.IO.File.Exists(editorWindow))
+            {
+                try
+                {
+                    string args = "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + editorWindow + "\""
+                                + (string.IsNullOrEmpty(startTake) ? "" : " -Take \"" + startTake + "\"");
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("powershell.exe", args)
+                        { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = EditorHome.Dir(appDir) });
+                    Toast("The Take Editor is opening");
+                    return;
+                }
+                catch (Exception ex) { Toast("The Take Editor could not start: " + ex.Message); }
+            }
             string tts = FindTts();
             videoWin = new VideoMaker(EditorHome.Dir(appDir), TakesDir(), tts == null ? null : System.IO.Path.Combine(tts, ".venv", "Scripts", "python.exe"), FindBlender(), startTake, (mp4, heading) =>
             {
