@@ -80,6 +80,7 @@ namespace Prompter
         public bool Blackout = false;         // keep the strip's screen black all the time (L)
         public bool BlackoutTakes = true;     // black it out during takes and light checks: a bright monitor lights you from below and reflects in glass behind you
         public bool BlackoutAll = false;      // ...and every other screen too
+        public bool CheckCams = true;         // before every take: one still from each camera, and the take waits if a view is bad
         public bool ScreenLight = false;      // light your face with the screen behind the strip (set by Auto light)
         public double[] PanelLevels = new double[27];
         public string PanelTint = "#FFFFFF";
@@ -1636,6 +1637,11 @@ namespace Prompter
             var cam2Menu = lazy("Second camera", FillCamera2Menu);
             refresh.Add(() => { cam2Menu.Header = "Second camera:  " + (cfg.Camera2.Length == 0 ? "off" : cfg.Camera2); });
             picture.Items.Add(cam2Menu);
+            picture.Items.Add(tick("Check the cameras before every take", "", () => cfg.CheckCams, () =>
+            {
+                cfg.CheckCams = !cfg.CheckCams; SaveSoon();
+                Toast(cfg.CheckCams ? "Every camera's view is checked before a take starts" : "The cameras are not checked before a take");
+            }));
             picture.Items.Add(new Separator());
             picture.Items.Add(item("Light check and Auto light...", "K", LightCheck));
             picture.Items.Add(tick("Light my face with the screen during takes", "", () => cfg.ScreenLight, ToggleScreenLight));
@@ -1801,6 +1807,12 @@ namespace Prompter
                 usedCamera2 = c2.Success && c2.Groups[1].Value != "no" ? c2.Groups[1].Value : null;
                 if (cfg.Camera2.Length > 0 && cfg.Camera2 != cfg.Camera && usedCamera2 == null && cam2Warned != cfg.Camera2)
                 { cam2Warned = cfg.Camera2; Toast("The second camera \"" + cfg.Camera2 + "\" is not connected. Takes record one camera until it is plugged in.", 8); }
+                if (usedCamera2 != null)
+                {   // a moment for its exposure to settle, then look at where the head sits in its picture
+                    var c2t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
+                    c2t.Tick += (s2, e2) => { c2t.Stop(); CheckCam2Framing(); };
+                    c2t.Start();
+                }
                 // video takes use the sound check too: the level it chose for this mic (put back when the camera is released)
                 int level = VoiceProfile.Int(VoiceProfile.Load(appDir, cfg.Mic), "level", -1);
                 if (level >= 0) rec.Send("micvol " + level, r => apply()); else apply();
@@ -1982,6 +1994,152 @@ namespace Prompter
         // With two cameras connected, every video take also records the second one (takes\cam2\<same name>.mp4).
         // Lines marked {camera 2} in the script are read into it: the strip jumps to the other screen, under that
         // camera, and back afterwards. The times are saved beside the second file so the edit cuts to it there.
+        // The second camera's picture is not on screen during a take, so a head cut off at its top edge is found only
+        // in the edit (Dec 11, Gettysburg: every second-camera shot of the take). One still and Windows' face finder
+        // say so when the camera opens and after each take.
+        // ---- the check before every take. Every camera's view, not only the main one: one still each, Windows' face
+        // finder, and the take does not start on a bad view until you have seen it (Dec 11: a whole take with the top of
+        // the head cut off on the second camera, found only in the edit). A camera added later goes in the list in
+        // CheckCamerasThen and gets the same check.
+        Window camCheckWin; string camCheckPassed2;      // the second camera that has passed with your face in view, this session
+
+        static string CamFault(string jpg, string faces, out Int32Rect box, out bool noFace)
+        {
+            box = Int32Rect.Empty; noFace = false;
+            BitmapSource bmp;
+            using (var fs = File.OpenRead(jpg)) bmp = BitmapDecoder.Create(fs, BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0];
+            int W = bmp.PixelWidth, H = bmp.PixelHeight, area = 0;
+            foreach (var f in faces.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                int[] q;
+                try { q = f.Split(',').Select(v => int.Parse(v.Trim(), CultureInfo.InvariantCulture)).ToArray(); } catch { continue; }
+                if (q.Length == 4 && q[2] * q[3] > area) { area = q[2] * q[3]; box = new Int32Rect(q[0], q[1], q[2], q[3]); }
+            }
+            if (area == 0) { noFace = true; return "it cannot find your face. Sit where you will be for the take and look at this camera."; }
+            // the face finder's box stops at the forehead: a box that starts at the top edge means the hair is out of the picture
+            if ((double)box.Y / H < 0.06) return "the top of your head is cut off. Tilt this camera up, or sit lower.";
+            if ((double)(box.Y + box.Height) / H > 0.97) return "your chin is cut off at the bottom. Tilt this camera down, or sit higher.";
+            if ((double)box.X / W < 0.02 || (double)(box.X + box.Width) / W > 0.98) return "your face is cut off at the side. Turn this camera toward you.";
+            double size = (double)box.Height / H;
+            if (size < 0.12) return "you are too far away: your face is small in the picture. Move this camera closer.";
+            if (size > 0.62) return "you are too close: your face fills the picture. Move this camera back.";
+            int cx = Math.Max(0, box.X + box.Width / 4), cy = Math.Max(0, box.Y + box.Height * 3 / 10);
+            int cw = Math.Min(Math.Max(1, box.Width / 2), W - cx), ch = Math.Min(Math.Max(1, box.Height * 45 / 100), H - cy);
+            if (cw < 1 || ch < 1) return null;
+            var px = new byte[cw * ch * 4];
+            new FormatConvertedBitmap(bmp, PixelFormats.Bgr32, null, 0).CopyPixels(new Int32Rect(cx, cy, cw, ch), px, cw * 4, 0);
+            double sum = 0;
+            for (int i = 0; i < px.Length; i += 4) sum += 0.0722 * px[i] + 0.7152 * px[i + 1] + 0.2126 * px[i + 2];
+            double lum = sum / (px.Length / 4) / 255.0;
+            if (lum < 0.20) return "your face is too dark. Add light in front of you.";
+            if (lum > 0.86) return "your face is too bright: it has burned out. Turn the light down, or away from you.";
+            return null;
+        }
+
+        void CheckCamerasThen(Action go, double settle)
+        {
+            if (!cfg.CheckCams || cfg.Podcast) { go(); return; }
+            var cams = new List<string[]> { new[] { "Main camera", "snap", "teleprompter_camcheck1.jpg" } };
+            if (usedCamera2 != null) cams.Add(new[] { "Second camera", "snap2", "teleprompter_camcheck2.jpg" });
+            Toast(cams.Count > 1 ? "Checking the cameras..." : "Checking the camera...");
+            Action<int> step = null;
+            step = k =>
+            {
+                if (state != State.Arming) return;
+                if (k >= cams.Count) { Toast(""); go(); return; }
+                string jpg = System.IO.Path.Combine(System.IO.Path.GetTempPath(), cams[k][2]);
+                rec.Send(cams[k][1] + " " + jpg, r1 =>
+                {
+                    if (state != State.Arming) return;
+                    if (!r1.StartsWith("ok")) { step(k + 1); return; }          // no still: the check itself never stops a take
+                    rec.Send("face " + jpg, r2 =>
+                    {
+                        if (state != State.Arming) return;
+                        string fault = null; Int32Rect box = Int32Rect.Empty; bool noFace = false, second = k > 0;
+                        try { fault = CamFault(jpg, r2.StartsWith("ok face") ? r2.Substring(7).Trim() : "", out box, out noFace); } catch { fault = null; }
+                        if (second && fault == null) camCheckPassed2 = usedCamera2;
+                        // at the start of a take you face the main camera, and the second one may not find a turned face:
+                        // once it has passed with your face in view, a missing face there does not stop the next takes
+                        if (second && noFace && camCheckPassed2 != null && camCheckPassed2 == usedCamera2) fault = null;
+                        if (fault == null) { step(k + 1); return; }
+                        ShowCamFault(cams[k][0], fault, jpg, box, () => step(k), () => { if (second) camCheckPassed2 = usedCamera2; step(k + 1); });
+                    });
+                });
+            };
+            if (settle <= 0) { step(0); return; }
+            var st = new DispatcherTimer { Interval = TimeSpan.FromSeconds(settle) };     // a camera just opened: let its exposure settle
+            st.Tick += (s0, e0) => { st.Stop(); step(0); };
+            st.Start();
+        }
+
+        void ShowCamFault(string cam, string fault, string jpg, Int32Rect box, Action again, Action anyway)
+        {
+            if (camCheckWin != null) { var old = camCheckWin; camCheckWin = null; old.Tag = "x"; old.Close(); }
+            Toast("");
+            var bi = new BitmapImage(); bi.BeginInit(); bi.CacheOption = BitmapCacheOption.OnLoad; bi.StreamSource = new MemoryStream(File.ReadAllBytes(jpg)); bi.EndInit();
+            var pic = new Grid { Width = bi.PixelWidth, Height = bi.PixelHeight };
+            pic.Children.Add(new Image { Source = bi, Stretch = Stretch.Fill });
+            var cv = new Canvas();
+            if (!box.IsEmpty)
+            {
+                var rr = new Rectangle { Width = box.Width, Height = box.Height, Stroke = Coral, StrokeThickness = Math.Max(3, bi.PixelWidth / 250) };
+                Canvas.SetLeft(rr, box.X); Canvas.SetTop(rr, box.Y); cv.Children.Add(rr);
+            }
+            pic.Children.Add(cv);
+            var uiF = new FontFamily("Segoe UI");
+            var msg = new TextBlock { Text = cam + ": " + fault, FontFamily = new FontFamily("Segoe UI Semibold"), FontSize = 18, Foreground = Future, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(14, 12, 14, 4) };
+            var sub = new TextBlock { Text = "The take has not started. Fix it and press Check again, or record it as it is.", FontFamily = uiF, FontSize = 13.5, Foreground = Dim,
+                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(14, 0, 14, 10) };
+            Func<string, Button> btn = t => new Button { Content = t, FontFamily = uiF, FontSize = 14.5, Padding = new Thickness(16, 7, 16, 7), Margin = new Thickness(0, 0, 10, 0) };
+            Button bAgain = btn("Check again"), bAny = btn("Record anyway"), bCancel = btn("Cancel the take");
+            bAgain.IsDefault = true; bCancel.IsCancel = true;
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(14, 0, 14, 14) };
+            row.Children.Add(bAgain); row.Children.Add(bAny); row.Children.Add(bCancel);
+            var dock = new DockPanel();
+            DockPanel.SetDock(row, Dock.Bottom); DockPanel.SetDock(sub, Dock.Bottom); DockPanel.SetDock(msg, Dock.Bottom);
+            dock.Children.Add(row); dock.Children.Add(sub); dock.Children.Add(msg);
+            dock.Children.Add(new Viewbox { Child = pic, Stretch = Stretch.Uniform, Margin = new Thickness(10, 10, 10, 0) });
+            var win = new Window { Title = "Check the cameras", Width = 780, Height = 640, Topmost = true, ShowInTaskbar = false, Content = dock,
+                Background = new SolidColorBrush(Color.FromRgb(0x10, 0x14, 0x14)), WindowStartupLocation = WindowStartupLocation.CenterScreen };
+            bAgain.Click += (s0, e0) => { win.Tag = "x"; win.Close(); Toast("Checking again..."); again(); };
+            bAny.Click += (s0, e0) => { win.Tag = "x"; win.Close(); anyway(); };
+            bCancel.Click += (s0, e0) => win.Close();
+            win.Closed += (s0, e0) =>
+            {
+                if (camCheckWin == win) camCheckWin = null;
+                if ((win.Tag as string) != "x" && state == State.Arming) { state = State.Idle; take = null; Toast("Take cancelled. Nothing was recorded."); }
+            };
+            camCheckWin = win; win.Show(); win.Activate();
+        }
+
+        void CheckCam2Framing()
+        {
+            if (usedCamera2 == null || state != State.Idle || cfg.Podcast) return;
+            string jpg2 = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "teleprompter_cam2check.jpg");
+            rec.Send("snap2 " + jpg2, r1 =>
+            {
+                if (!r1.StartsWith("ok")) return;
+                rec.Send("face " + jpg2, r2 =>
+                {
+                    if (!r2.StartsWith("ok face")) return;
+                    try
+                    {
+                        int h2;
+                        using (var fs = File.OpenRead(jpg2)) h2 = BitmapDecoder.Create(fs, BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0].PixelHeight;
+                        int top = -1, area = 0;
+                        foreach (var f in r2.Substring(7).Trim().Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+                        {
+                            var p = f.Split(',').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray();
+                            if (p.Length == 4 && p[2] * p[3] > area) { area = p[2] * p[3]; top = p[1]; }
+                        }
+                        if (top >= 0 && h2 > 0 && (double)top / h2 < 0.06)
+                            Toast("Second camera: your head is cut off at the top of its picture. Tilt the laptop screen back or sit lower. To see it: menu, Picture, Choose the camera and check the framing.", 14);
+                    }
+                    catch { }
+                });
+            });
+        }
+
         void SetCamera2(string n)
         {
             cfg.Camera2 = n; cam2Warned = null; SaveSoon();
@@ -2848,12 +3006,12 @@ namespace Prompter
                 EnsureMic(() => { if (state == State.Arming) startRec(); },
                     err => { Toast("Microphone failed: " + err, 10); state = State.Idle; take = null; });
             }
-            else if (rec.InitCamera == CamKey()) startRec();
+            else if (rec.InitCamera == CamKey()) CheckCamerasThen(startRec, 0);
             else
             {
                 Toast("Starting camera...");
                 ClosePreview();
-                EnsureCamera(() => { if (state == State.Arming) startRec(); },
+                EnsureCamera(() => { if (state == State.Arming) CheckCamerasThen(startRec, 1.5); },
                     err => { Toast("Camera failed: " + err, 10); state = State.Idle; take = null; });
             }
         }
@@ -2869,6 +3027,7 @@ namespace Prompter
 
         void EndTakeNow(Action then)
         {
+            if (camCheckWin != null) { var cw0 = camCheckWin; camCheckWin = null; cw0.Tag = "x"; cw0.Close(); }      // the take is over: so is its camera check
             var t = take;
             state = State.Idle;
             ShowCountdown(null);
@@ -2898,6 +3057,7 @@ namespace Prompter
                     // podcast: let go of the mic between takes. A headset whose mic stays open stays in call mode, and
                     // then nothing else plays through it (a take played back was silent). The next take reopens it.
                     if (cfg.Podcast) { rec.Send("release", null); rec.InitCamera = null; }
+                    else if (t.Cam2 != null && reply.StartsWith("ok")) CheckCam2Framing();
                     if (then != null) then();
                     else if (reply.StartsWith("ok") && cfg.ReviewTakes) ShowReview(file, t.Number, length, t.Bad);
                 });
